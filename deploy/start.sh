@@ -28,7 +28,7 @@ main() {
   lock="$(sha256sum package-lock.json | cut -d' ' -f1)"
   if [ ! -d node_modules ] || [ "$(cat node_modules/.lock-sha256 2>/dev/null || true)" != "$lock" ]; then
     echo "[deploy] inštalujem závislosti (npm ci)"
-    npm ci --omit=dev --no-audit --no-fund
+    NPM_CONFIG_UPDATE_NOTIFIER=false npm ci --omit=dev --no-audit --no-fund
     echo "$lock" > node_modules/.lock-sha256
   fi
 

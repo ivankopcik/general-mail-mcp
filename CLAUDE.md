@@ -35,16 +35,15 @@ Testy (`test/`): `npm test` spustí GreenMail v Dockeri (127.0.0.1:3143 IMAP, :3
 ## Produkčné nasadenie
 
 - URL konektora: `https://mail-mcp.demo.forbestclients.com/mcp` (v Claude: Settings → Connectors → Add custom connector).
-- Beží na Hostinger VPS `general.server.forbestclients.com` (VM 1443764) ako Docker Compose projekt `fbc-mail-mcp`: `node:22-alpine`, za Traefikom (externá sieť `carcaido_carcaido`), volume `fbc-mail-home` → `/home/node` (kód v `app/`, dáta v `data/`). IMAP `imap.m1.websupport.sk:993`, SMTP `smtp.m1.websupport.sk:465`.
-- Spravuje sa cez **Hostinger konektor** (`vps_docker_get`, `vps_docker_create`, `vps_docker_logs`, `vps_docker_containers`). `vps_docker_get` vráti aktuálny compose aj `.env` (`LOGIN_PASSWORD`, `SETUP_TOKEN`) – tajomstvá nikam nekopíruj ani nevypisuj používateľovi.
-- **Ako sa nasadzuje kód:** kód nie je v image. Kontajner pri štarte skontroluje `bundle.tgz` proti `BUNDLE_SHA256` v compose. Ak nesedí alebo chýba, spustí malý prijímač, ktorý čaká na `POST /__bundle` s hlavičkou `x-token: <SETUP_TOKEN>` a telom presne s daným sha256. Potom rozbalí, spustí `npm ci --omit=dev` (len pri zmene lockfile) a `node src/server.js`.
-- **Postup pri novej verzii:**
-  1. `tar czf bundle.tgz package.json package-lock.json src` (bez `node_modules`), spočítaj `sha256sum`.
-  2. Načítaj compose cez `vps_docker_get`, zmeň len `BUNDLE_SHA256`, nasaď cez `vps_docker_create` s rovnakým `environment`.
-  3. Počkaj, kým `/healthz` vráti `{"ok":true,"waiting_for_code":true}`, a nahraj `curl -H "x-token: …" --data-binary @bundle.tgz https://mail-mcp.demo.forbestclients.com/__bundle`.
-  4. Over `/healthz` → `{"ok":true,"server":"FBC Mail"}`. Zmena na produkcii vyžaduje súhlas Ivana.
-- Verzia v gite (commit `1fce3df`) zodpovedá nasadenému bundlu so sha256 `9e678ef92d8845475518ad329b15d9fa7663c991b1506f356eb8c68f5f53811c`.
-- Opravy z code review (december 2026, vetva `fix/code-review`) ešte nie sú nasadené. Pred nasadením over, že číselné premenné v produkčnom compose (`SEND_LIMIT_PER_HOUR`, `MAX_ATTACHMENT_MB`, `*_TTL_*`, `TRUST_PROXY_HOPS`, porty) prejdú novou validáciou, inak server nenaštartuje.
+- Beží na Hostinger VPS `general.server.forbestclients.com` (VM 1443764) ako Docker Compose projekt `fbc-mail-mcp` (`/docker/fbc-mail-mcp/docker-compose.yml`): `node:22` (obsahuje git), používateľ 1000, za Traefikom (externá sieť `carcaido_carcaido`), volume `fbc-mail-home` → `/home/node` (kód v `app/` ako git klon, dáta v `data/`). IMAP `imap.m1.websupport.sk:993`, SMTP `smtp.m1.websupport.sk:465`. Na serveri bežia aj iné projekty: meň len `fbc-mail-mcp`.
+- Prístup: SSH na server (prihlasovacie údaje sú v lokálnej pamäti Claude, nie v repozitári) alebo Hostinger konektor (`vps_docker_get`, `vps_docker_create`, `vps_docker_logs`). Compose obsahuje tajomstvá (`LOGIN_PASSWORD`, `SETUP_TOKEN`, `ACCOUNTS_JSON`): nikam ich nekopíruj ani nevypisuj, pri čítaní ich maskuj.
+- **Ako sa nasadzuje kód: git pull.** Kód nie je v image. Príkaz v compose pri prvom štarte naklonuje `GIT_REPO` (tento repozitár) do `/home/node/app` a pri každom štarte spustí `deploy/start.sh`: `git fetch` + checkout `origin/$GIT_BRANCH` (main), `npm ci --omit=dev` len pri zmene `package-lock.json`, `node src/server.js`. Ak git nie je dostupný, spustí naposledy stiahnutý kód. Vzor: `deploy/docker-compose.example.yml`.
+- **Postup pri novej verzii** (zmena na produkcii vyžaduje súhlas Ivana):
+  1. `npm test`, zlúčiť do `main`, `git push origin main`.
+  2. Reštart kontajnera: na serveri `cd /docker/fbc-mail-mcp && docker compose restart app` (alebo reštart cez Hostinger konektor).
+  3. V logu (`docker compose logs --tail 20 app`) over riadok `[deploy] kód: <commit>` a `/healthz` → `{"ok":true,"server":"FBC Mail"}`.
+- **Návrat na staršiu verziu:** do `environment` v compose pridaj `GIT_COMMIT: <sha>` a `docker compose up -d`; po oprave ho odstráň.
+- Pred zmenou premenných v compose over, že číselné hodnoty (`SEND_LIMIT_PER_HOUR`, `MAX_ATTACHMENT_MB`, `*_TTL_*`, `TRUST_PROXY_HOPS`, porty) prejdú validáciou v `config.js`, inak server nenaštartuje.
 
 ## Stav (december 2026)
 
