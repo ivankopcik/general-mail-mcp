@@ -20,6 +20,21 @@ if (process.argv.includes('--revoke-all')) {
 
 const accounts = new Accounts(config.accounts);
 
+// Uloží overené heslo k schránke. Ak sa zmenilo oproti doterajšiemu (napr. po podozrení na únik),
+// odhlási všetky zariadenia (tokeny aj zapamätané zariadenia), aby staré heslo ani skôr vydané tokeny
+// už neotvorili prístup. Prvé zadanie hesla ani zadanie rovnakého hesla nikoho neodhlási.
+// Vráti true, ak sa zariadenia odhlásili.
+async function rememberMailboxPassword(acc, password, source) {
+  const previous = acc.imapPass();
+  setPasswords(acc.id, { imap: password });
+  await acc.close().catch(() => {});
+  console.log(`[${source}] heslo k schránke ${acc.id} overené a uložené`);
+  if (!previous || previous === password) return false;
+  provider.revokeAll();
+  console.log(`[${source}] heslo k schránke ${acc.id} sa zmenilo, všetky zariadenia odhlásené`);
+  return true;
+}
+
 // Prihlásenie Claude aj heslom k (predvolenej) schránke.
 // Známe (už overené) heslo porovnáme lokálne, IMAP server sa pýtame len na neznáme heslo
 // a len v obmedzenom počte (stráži OwnerOAuthProvider.checkPassword).
@@ -35,11 +50,7 @@ provider.mailboxPassword = {
     const acc = accounts.get();
     const r = await acc.testCredentials(password);
     if (r.imap !== 'ok') return false;
-    if (!acc.acc.imap.pass && acc.imapPass() !== password) {
-      setPasswords(acc.id, { imap: password });
-      await acc.close().catch(() => {});
-      console.log(`[login] heslo k schránke ${acc.id} overené a uložené`);
-    }
+    if (!acc.acc.imap.pass && acc.imapPass() !== password) await rememberMailboxPassword(acc, password, 'login');
     return true;
   },
 };
@@ -107,7 +118,7 @@ const setupOk = token => {
   return crypto.timingSafeEqual(a, b);
 };
 
-function setupPage(token, results = {}) {
+function setupPage(token, results = {}, { revoked = false } = {}) {
   const rows = accounts.all().map(a => {
     const r = results[a.id];
     let status = a.hasPassword() ? '<div class="st ok">Heslo je nastavené.</div>' : '<div class="st">Heslo zatiaľ nie je zadané.</div>';
@@ -122,6 +133,7 @@ function setupPage(token, results = {}) {
   return renderPage(`${config.serverName} – nastavenie`, `<form class="card" method="post" action="/setup">
 <h1>${escapeHtml(config.serverName)}</h1>
 <p>Zadaj heslo k schránke, rovnaké ako v Apple Mail. Uloží sa len na tomto serveri, až keď overím, že prihlásenie funguje.</p>
+${revoked ? '<p class="st ok">Heslo sa zmenilo, preto som odhlásil všetky zariadenia. Claude sa musí znova pripojiť s novým heslom.</p>' : ''}
 <input type="hidden" name="token" value="${escapeHtml(token)}">${rows}
 <div class="row"><button class="primary" type="submit">Overiť a uložiť</button></div></form>`);
 }
@@ -138,22 +150,23 @@ app.post('/setup', setupLimiter, express.urlencoded({ extended: false, limit: '1
   if (!setupOk(token)) return res.status(404).type('html').send(messagePage('Nenájdené', 'Tento odkaz neplatí.'));
   const results = {};
   let anyOk = false;
+  let revoked = false;
   for (const a of accounts.all()) {
     const pw = req.body[`pw_${a.id}`];
     if (typeof pw !== 'string' || !pw) continue;
     const r = await a.testCredentials(pw);
     results[a.id] = r;
     if (r.imap === 'ok') {
-      setPasswords(a.id, { imap: pw });
+      if (await rememberMailboxPassword(a, pw, 'setup')) revoked = true;
       anyOk = true;
-      await a.close().catch(() => {});
-      console.log(`[setup] heslo pre ${a.id} overené a uložené (smtp: ${r.smtp})`);
+      console.log(`[setup] smtp pre ${a.id}: ${r.smtp}`);
     } else {
       console.log(`[setup] heslo pre ${a.id} neprešlo: ${r.imap_error}`);
     }
   }
+  // až po prípadnom odhlásení všetkých zariadení: tento prehliadač ostane zapamätaný
   if (anyOk) provider.createOwnerSession(res);
-  res.type('html').send(setupPage(token, results));
+  res.type('html').send(setupPage(token, results, { revoked }));
 });
 
 // /healthz = beží proces; /healthz?deep=1 overí aj IMAP a SMTP (len zo servera samotného)

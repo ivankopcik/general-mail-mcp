@@ -9,16 +9,17 @@ Komunikuj po slovensky (s diakritikou). Komentáre a texty v kóde sú po sloven
 ```bash
 npm ci
 node --env-file=.env src/server.js     # lokálne spustenie (.env podľa .env.example)
-npm run revoke-all                     # zruší všetky OAuth tokeny
+npm run revoke-all                     # zruší všetky OAuth tokeny aj zapamätané zariadenia
 node --check src/*.js                  # rýchla kontrola syntaxe
+npm test                               # celá sada testov (potrebuje Docker)
 ```
 
-Testy v repozitári nie sú (pôvodná sada 49 testov proti Dovecotu v Dockeri sa nezachovala). Pri zmenách over aspoň: štart servera, `GET /healthz`, OAuth flow a nástroje proti testovaciemu IMAP serveru (napr. Dovecot alebo GreenMail v Dockeri), nie proti ostrej schránke.
+Testy (`test/`): `npm test` spustí GreenMail v Dockeri (127.0.0.1:3143 IMAP, :3025 SMTP), vytvorí priečinky, spustí testy konfigurácie, testy nad triedami (`unit.test.mjs`), HTTP testy proti lokálnemu serveru (`http.test.mjs`: OAuth, blokovanie, MCP nástroje) a testy zmeny hesla (`password-change.test.mjs`), potom kontajner zmaže (`KEEP_GREENMAIL=1` ho nechá). Nikdy netestuj proti ostrej schránke. Pri zmene správania pridaj alebo uprav test.
 
 ## Architektúra (`src/`)
 
-- `server.js` – Express 5. Endpointy: OAuth router zo SDK (`/.well-known/*`, `/authorize`, `/token`, `/register`), `POST /oauth/login`, `POST /mcp` (Streamable HTTP, za bearer auth, stateless), `GET|POST /setup` (zadanie hesla ku schránke, chránené `SETUP_TOKEN`), `GET /healthz`. Prihlásenie do OAuth ide aj heslom ku schránke – overí sa priamo na IMAP.
-- `oauth.js` – OAuth 2.1 server pre jedného vlastníka (DCR, PKCE). Tokeny ukladá len ako SHA-256 hash do `DATA_DIR/oauth.json`.
+- `server.js` – Express 5. Endpointy: OAuth router zo SDK (`/.well-known/*`, `/authorize`, `/token`, `/register`), `POST /oauth/login`, `POST /mcp` (Streamable HTTP, za bearer auth, stateless), `GET|POST /setup` (zadanie hesla ku schránke, chránené `SETUP_TOKEN`), `GET /healthz`. Prihlásenie do OAuth ide aj heslom ku schránke: známe heslo sa porovná lokálne, neznáme sa overí na IMAP. Keď sa heslo k schránke zmení (cez `/setup` alebo prihlásením novým heslom), odhlásia sa všetky zariadenia.
+- `oauth.js` – OAuth 2.1 server pre jedného vlastníka (DCR, PKCE). Tokeny ukladá len ako SHA-256 hash do `DATA_DIR/oauth.json`. Blokovanie chybných prihlásení: 5 na IP a 10 spolu za 15 minút, zapamätané zariadenie (cookie `fbc_owner`) sa neblokuje; overenie neznámeho hesla na IMAP najviac 3 neúspešné za hodinu.
 - `config.js` – načítanie env premenných a účtov (`ACCOUNTS_JSON` alebo `ACCOUNTS_FILE`, prípadne jeden účet cez `IMAP_HOST`/`IMAP_USER`/…). Validácia, pri chybe `process.exit(1)`.
 - `secrets.js` – heslá zadané cez `/setup`, uložené v `DATA_DIR/secrets.json` (práva 600).
 - `mail.js` – trieda `Accounts` / účet: ImapFlow, mailparser, nodemailer. Čítanie cez EXAMINE + BODY.PEEK.

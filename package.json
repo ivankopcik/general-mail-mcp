@@ -7,6 +7,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
+    "test": "node test/run.mjs",
     "revoke-all": "node src/server.js --revoke-all"
   },
   "engines": {

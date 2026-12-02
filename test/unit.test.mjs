@@ -1,0 +1,110 @@
+// Testy priamo nad triedami Account a OwnerOAuthProvider proti GreenMail.
+// Prostredie (ACCOUNTS_JSON, DATA_DIR, …) nastavuje run.mjs ešte pred importom config.js.
+
+import { GM, check, section, finish } from './lib.mjs';
+
+const { config } = await import('../src/config.js');
+const { Accounts } = await import('../src/mail.js');
+const { OwnerOAuthProvider } = await import('../src/oauth.js');
+const { setPasswords } = await import('../src/secrets.js');
+
+setPasswords('ivan', { imap: GM.pass });
+const accounts = new Accounts(config.accounts);
+const acc = accounts.get();
+
+// Dočasne „odoberie“ klientovi schopnosti servera (GreenMail má UIDPLUS aj MOVE) a potom ich vráti.
+async function withoutCapabilities(caps, fn) {
+  const c = await acc.getClient();
+  const saved = new Map(c.capabilities);
+  for (const cap of caps) c.capabilities.delete(cap);
+  try { return await fn(); } finally { for (const [k, v] of saved) c.capabilities.set(k, v); }
+}
+
+await section('[U1] spojenie sa nezavrie počas bežiacej operácie', async () => {
+  let during = 'unset';
+  await acc.withMailbox('INBOX', { readOnly: true }, async () => { during = acc.idleTimer; await new Promise(r => setTimeout(r, 50)); });
+  check('počas operácie nebeží časovač nečinnosti', during === null, String(during));
+  check('po operácii sa časovač spustí', acc.idleTimer !== null && acc.busy === 0);
+  let inner = 'unset';
+  await acc.withClient(async c => { inner = acc.idleTimer; await c.noop(); });
+  check('withClient tiež drží spojenie', inner === null && acc.busy === 0);
+  await acc.withMailbox('INBOX', { readOnly: true }, async () => { await acc.listMailboxes({ withCounts: false }); inner = acc.idleTimer; });
+  check('vnorená operácia nespustí časovač predčasne', inner === null);
+  await acc.withMailbox('Neexistuje', {}, async () => {}).catch(() => {});
+  check('aj po chybe sa busy vráti na 0', acc.busy === 0);
+});
+
+await section('[U2] hodinový limit odosielania pri súbežných odoslaniach', async () => {
+  const orig = config.sendLimitPerHour;
+  try {
+    config.sendLimitPerHour = 2;
+    acc.sendLog = [];
+    const results = await Promise.allSettled(Array.from({ length: 5 }, (_, i) =>
+      acc.deliver({ to: ['limit@test.local'], subject: 'limit ' + i, text: 'x' })));
+    const sent = results.filter(r => r.status === 'fulfilled').length;
+    const limited = results.filter(r => r.status === 'rejected' && r.reason.code === 'rate_limited').length;
+    check('z 5 súbežných prešli presne 2, 3 odmietol limit', sent === 2 && limited === 3, `${sent} odoslané, ${limited} odmietnuté`);
+
+    acc.sendLog = [];
+    const realTransport = acc._transport;
+    acc._transport = { sendMail: async () => { throw new Error('SMTP padol'); }, close() {} };
+    const err = await acc.deliver({ to: ['x@test.local'], subject: 's', text: 'x' }).catch(e => e);
+    acc._transport = realTransport;
+    check('pri chybe SMTP sa rezervácia v limite uvoľní', err.code === 'send_failed' && acc.sendLog.length === 0, `${err.code} ${acc.sendLog.length}`);
+  } finally {
+    config.sendLimitPerHour = orig;
+    acc.sendLog = [];
+  }
+});
+
+await section('[U3] adresy: neplatné sa odmietnu, obálka sedí s hlavičkami', async () => {
+  const err = await acc.deliver({ to: ['nie je adresa'], subject: 's', text: 'x' }).catch(e => e);
+  check('neplatná adresa -> invalid_argument', err.code === 'invalid_argument', err.message);
+  const r = await acc.deliver({ to: ['"Doe, John" <john@test.local>', 'Bob <BOB@test.local>'], cc: ['c@test.local'], subject: 's', text: 'x' });
+  check('obálka obsahuje presne adresy z hlavičiek', JSON.stringify([...r.accepted].sort()) === JSON.stringify(['bob@test.local', 'c@test.local', 'john@test.local']), JSON.stringify(r.accepted));
+});
+
+await section('[U4] server bez UIDPLUS: send_draft nespustí obyčajný EXPUNGE', async () => {
+  const d = await acc.saveDraft({ to: ['koncept@test.local'], subject: 'Bez UIDPLUS', body: 'text' });
+  const other = await acc.withClient(c => c.append('Drafts', 'From: a@test.local\r\nSubject: deleted\r\n\r\nx', ['\\Deleted']));
+  const r = await withoutCapabilities(['UIDPLUS'], () => acc.sendDraft({ id: d.id }));
+  check('mail sa odoslal', r.sent === true);
+  check('koncept ostal (draft_removed=false, s dôvodom)', r.draft_removed === false && /UIDPLUS/.test(r.draft_remove_error || ''), JSON.stringify(r));
+  const left = await acc.withMailbox('Drafts', {}, async c => (await c.search({ uid: `${d.id},${other.uid}` }, { uid: true })) || []);
+  check('koncept aj iný \\Deleted mail sú stále v Konceptoch', left.length === 2, JSON.stringify(left));
+});
+
+await section('[U5] server bez MOVE a UIDPLUS: presun sa odmietne, nič sa nezmaže', async () => {
+  const m = await acc.withClient(c => c.append('INBOX', 'From: a@test.local\r\nSubject: na presun\r\n\r\nx', []));
+  const err = await withoutCapabilities(['UIDPLUS', 'MOVE'], () => acc.moveEmails({ ids: [m.uid], destination: 'Trash' })).catch(e => e);
+  check('presun odmietnutý (unsupported)', err?.code === 'unsupported', err?.message);
+  const r = await acc.moveEmails({ ids: [m.uid], destination: 'Trash' });
+  check('so schopnosťou MOVE presun funguje', r.succeeded === 1, JSON.stringify(r));
+});
+
+await section('[U6] OAuth: overenie hesla na IMAP je obmedzené, známe heslo sa overí lokálne', async () => {
+  const p = new OwnerOAuthProvider();
+  let remoteCalls = 0;
+  p.mailboxPassword = {
+    matchesKnown: pw => pw === 'zname-heslo',
+    verifyRemote: async () => { remoteCalls++; await new Promise(r => setTimeout(r, 20)); return false; },
+  };
+  const res = await Promise.all(Array.from({ length: 10 }, (_, i) => p.checkPassword('zle' + i)));
+  check('10 súbežných chybných hesiel -> najviac 3 pokusy na IMAP', remoteCalls === 3 && res.every(x => x === false), `remote=${remoteCalls}`);
+  check('známe heslo prejde bez IMAP', (await p.checkPassword('zname-heslo')) === true && remoteCalls === 3);
+  check('LOGIN_PASSWORD prejde', (await p.checkPassword(config.loginPassword)) === true);
+  check('prázdne heslo a iný typ ako reťazec neprejdú', (await p.checkPassword('')) === false && (await p.checkPassword(['zname-heslo'])) === false);
+
+  const p2 = new OwnerOAuthProvider();
+  let n = 0;
+  p2.mailboxPassword = { matchesKnown: () => false, verifyRemote: async pw => { n++; return pw === 'dobre'; } };
+  for (let i = 0; i < 5; i++) await p2.checkPassword('dobre');
+  check('úspešné overenia na IMAP limit nevyčerpajú', n === 5 && p2.imapCheckFailures.length === 0, `n=${n} f=${p2.imapCheckFailures.length}`);
+
+  const p3 = new OwnerOAuthProvider();
+  p3.mailboxPassword = { matchesKnown: () => { throw new Error('x'); }, verifyRemote: async () => { throw new Error('y'); } };
+  check('výnimka pri overovaní neznamená úspech', (await p3.checkPassword('cokolvek')) === false);
+});
+
+await accounts.closeAll();
+finish();

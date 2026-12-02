@@ -1,0 +1,116 @@
+// Spustí všetky testy: npm test
+// Potrebuje Docker. Spustí GreenMail (testovací IMAP/SMTP server) na 127.0.0.1:3143 a :3025,
+// nikdy sa nepripája k ostrej schránke. Po skončení kontajner zmaže (KEEP_GREENMAIL=1 ho nechá bežať).
+
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { ImapFlow } from 'imapflow';
+import { REPO, GM, OLD_MAILBOX_PASSWORD, serverEnv } from './lib.mjs';
+
+const CONTAINER = 'fbc-mail-mcp-test-greenmail';
+const IMAGE = 'greenmail/standalone:2.1.3';
+const TEST_DIR = path.join(REPO, 'test');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fbc-mail-test-'));
+const results = [];
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const docker = args => spawnSync('docker', args, { encoding: 'utf8' });
+
+async function startGreenMail() {
+  if (docker(['version']).status !== 0) throw new Error('Docker nebeží. Testy potrebujú GreenMail v Dockeri.');
+  docker(['rm', '-f', CONTAINER]);
+  const opts = [
+    '-Dgreenmail.setup.test.smtp', '-Dgreenmail.setup.test.imap', '-Dgreenmail.hostname=0.0.0.0',
+    `-Dgreenmail.users=ivan:${GM.pass}@test.local`, '-Dgreenmail.users.login=email', '-Dgreenmail.verbose=false',
+  ].join(' ');
+  const r = docker(['run', '-d', '--name', CONTAINER,
+    '-p', `127.0.0.1:${GM.imapPort}:3143`, '-p', `127.0.0.1:${GM.smtpPort}:3025`,
+    '-e', `GREENMAIL_OPTS=${opts}`, IMAGE]);
+  if (r.status !== 0) throw new Error('GreenMail sa nespustil: ' + r.stderr);
+
+  // počkaj na IMAP a vytvor priečinky, ktoré má bežná schránka (GreenMail má len INBOX)
+  for (let i = 0; ; i++) {
+    const c = new ImapFlow({ host: GM.host, port: GM.imapPort, secure: false, auth: { user: GM.user, pass: GM.pass }, logger: false });
+    c.on('error', () => {});
+    try {
+      await c.connect();
+      for (const m of ['Drafts', 'Sent', 'Trash', 'Archive']) await c.mailboxCreate(m);
+      await c.logout();
+      return;
+    } catch (err) {
+      try { c.close(); } catch {}
+      if (i >= 120) throw new Error('GreenMail neodpovedá: ' + err.message);
+      await sleep(500);
+    }
+  }
+}
+
+function runNode(file, env) {
+  const r = spawnSync(process.execPath, [path.join(TEST_DIR, file)], { cwd: REPO, env, stdio: 'inherit' });
+  return r.status === 0;
+}
+
+async function withServer({ name, port, seedSecrets, extraEnv = {} }, fn) {
+  const dataDir = path.join(tmp, name);
+  fs.mkdirSync(dataDir, { recursive: true });
+  if (seedSecrets) fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify(seedSecrets), { mode: 0o600 });
+  const env = serverEnv({ port, dataDir, extra: extraEnv });
+  const logFile = path.join(tmp, name + '.log');
+  const out = fs.openSync(logFile, 'w');
+  const proc = spawn(process.execPath, ['src/server.js'], { cwd: REPO, env, stdio: ['ignore', out, out] });
+  const base = `http://localhost:${port}`;
+  try {
+    for (let i = 0; ; i++) {
+      try { if ((await fetch(base + '/healthz')).ok) break; } catch {}
+      if (proc.exitCode !== null || i >= 60) throw new Error(`server ${name} nenaštartoval:\n` + fs.readFileSync(logFile, 'utf8'));
+      await sleep(250);
+    }
+    return fn({ ...env, BASE: base });
+  } finally {
+    proc.kill();
+    await new Promise(r => (proc.exitCode !== null ? r() : proc.once('exit', r)));
+    const log = fs.readFileSync(logFile, 'utf8');
+    if (/\[tool\]|\[mcp\]|\[login\] Error|TypeError|ReferenceError/.test(log)) {
+      console.log(`\n--- log servera ${name} obsahuje chyby:\n${log}`);
+      results.push([`${name}: log servera bez chýb`, false]);
+    }
+  }
+}
+
+try {
+  console.log('Spúšťam GreenMail v Dockeri…');
+  await startGreenMail();
+
+  console.log('\n=== Konfigurácia ===');
+  results.push(['konfigurácia', runNode('config.test.mjs', { ...process.env, TEST_TMP: tmp })]);
+
+  console.log('\n=== Testy nad triedami (Account, OAuth) ===');
+  {
+    const dataDir = path.join(tmp, 'unit');
+    results.push(['triedy', runNode('unit.test.mjs', serverEnv({ port: 3990, dataDir }))]);
+  }
+
+  console.log('\n=== HTTP testy (OAuth, MCP nástroje) ===');
+  results.push(['http', await withServer({ name: 'http', port: 3999 }, env => runNode('http.test.mjs', env))]);
+
+  for (const mode of ['setup', 'login']) {
+    console.log(`\n=== Zmena hesla k schránke (${mode}) ===`);
+    const seedSecrets = { accounts: { ivan: { imap: OLD_MAILBOX_PASSWORD } } };
+    results.push([`zmena hesla (${mode})`, await withServer({ name: 'pw-' + mode, port: 3996, seedSecrets },
+      env => runNode('password-change.test.mjs', { ...env, MODE: mode }))]);
+  }
+} catch (err) {
+  console.error('\nCHYBA:', err.message);
+  results.push(['príprava', false]);
+} finally {
+  if (process.env.KEEP_GREENMAIL !== '1') docker(['rm', '-f', CONTAINER]);
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log('\n=== Súhrn ===');
+for (const [name, ok] of results) console.log(ok ? '  OK  ' : '  FAIL', name);
+const failedCount = results.filter(([, ok]) => !ok).length;
+console.log(failedCount ? `\nZLYHALO: ${failedCount}` : '\nVŠETKO PREŠLO');
+process.exit(failedCount ? 1 : 0);
