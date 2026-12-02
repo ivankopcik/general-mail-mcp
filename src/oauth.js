@@ -200,6 +200,7 @@ export class OwnerOAuthProvider {
     // Zapamätané zariadenie vlastníka heslo nezadáva, preto sa naň blokovanie nevzťahuje
     // (inak by ktokoľvek mohol chybnými pokusmi zablokovať vlastníka).
     const owner = this.isOwner(req);
+    const ownerGeneration = this.generation(); // z toho istého načítania stavu ako overenie cookie
     const ip = req.ip || req.socket?.remoteAddress || '?';
     if (!owner && this.loginBlocked(ip)) {
       res.status(429).type('html').send(messagePage('Príliš veľa pokusov', 'Prihlásenie je dočasne zablokované. Skús to o 15 minút.'));
@@ -217,9 +218,14 @@ export class OwnerOAuthProvider {
 
     this.pending.delete(reqId);
     const code = rand(32);
+    // Počítadlo odhlásení, ku ktorému kód patrí (kód vydaný pred odhlásením všetkých zariadení sa už nedá vymeniť).
+    // Zapamätané zariadenie: hodnota z chvíle overenia cookie, takže odhlásenie hneď potom kód zneplatní.
+    // Heslo: hodnota až po overení, lebo prihlásenie novým heslom samo odhlási všetky zariadenia a jeho kód
+    // musí platiť; jediné skutočné čakanie (overenie na IMAP) prejde len s práve platným heslom k schránke.
     this.store.reload();
+    const generation = owner ? ownerGeneration : this.generation();
     this.codes.set(code, {
-      generation: this.generation(), // kód vydaný pred odhlásením všetkých zariadení sa už nedá vymeniť
+      generation,
       clientId: pending.clientId,
       challenge: params.codeChallenge,
       redirectUri: params.redirectUri,

@@ -26,13 +26,13 @@ const accounts = new Accounts(config.accounts);
 // Vráti true, ak sa zariadenia odhlásili.
 async function rememberMailboxPassword(acc, password, source) {
   const previous = acc.imapPass();
+  const changed = !!previous && previous !== password;
+  // uloženie hesla a odhlásenie zariadení bez await medzi nimi: staré heslo prestane platiť v tom istom okamihu
   setPasswords(acc.id, { imap: password });
+  if (changed) provider.revokeAll();
+  console.log(`[${source}] heslo k schránke ${acc.id} overené a uložené${changed ? ', zmenilo sa: všetky zariadenia odhlásené' : ''}`);
   await acc.close().catch(() => {});
-  console.log(`[${source}] heslo k schránke ${acc.id} overené a uložené`);
-  if (!previous || previous === password) return false;
-  provider.revokeAll();
-  console.log(`[${source}] heslo k schránke ${acc.id} sa zmenilo, všetky zariadenia odhlásené`);
-  return true;
+  return changed;
 }
 
 // Prihlásenie Claude aj heslom k (predvolenej) schránke.
