@@ -164,6 +164,9 @@ await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke
 });
 
 await section('[11] výber schránok: pripojenie vidí len zaškrtnuté schránky', async () => {
+  // klient so zákerným názvom (nový riadok): v logu nesmie vzniknúť falošný záznam (overuje run.mjs)
+  await fetch(BASE + '/register', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: ['http://localhost/cb'], client_name: 'zlý\n[prihlásenie] FALOŠNÝ: povolené', token_endpoint_auth_method: 'none' }) });
   const clientId = await register();
   const page = await authorize(clientId, pkce());
   check('prihlasovacia stránka ponúka obe schránky na výber', page.html.includes('value="ivan"') && page.html.includes('value="druhy"') && !/checked/.test(page.html));

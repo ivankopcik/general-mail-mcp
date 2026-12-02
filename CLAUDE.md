@@ -23,6 +23,7 @@ Testy (`test/`): `npm test` spustí GreenMail v Dockeri (127.0.0.1:3143 IMAP, :3
 - `config.js` – načítanie env premenných a účtov (`ACCOUNTS_JSON` alebo `ACCOUNTS_FILE`, prípadne jeden účet cez `IMAP_HOST`/`IMAP_USER`/…). Validácia, pri chybe `process.exit(1)`.
 - `secrets.js` – heslá zadané cez `/setup`, uložené v `DATA_DIR/secrets.json` (práva 600).
 - `mail.js` – trieda `Accounts` / účet: ImapFlow, mailparser, nodemailer. Čítanie cez EXAMINE + BODY.PEEK.
+- Log (`docker compose logs app`): `[nástroj] <klient>(<6 znakov client_id>) <nástroj> schránka=<id> ok|CHYBA <kód> <ms>` pri každom volaní, `[prihlásenie] …` (povolené so schránkami a IP, nesprávne heslo, zablokované, zamietnuté), `[oauth] …` (nový klient, zrušený token), `[mail] …` (IMAP pripojenie, odoslaný mail). Nikdy obsah mailov, adresy, predmety, heslá ani tokeny; text od klienta sa čistí od riadiacich znakov. `LOG_LEVEL=silent` log vypne (testy ho zapínajú len pre HTTP testy a kontrolujú jeho obsah).
 - `tools.js` – registrácia MCP nástrojov (zod schémy): `list_accounts`, `list_mailboxes`, `list_emails`, `search_emails`, `get_email`, `get_emails`, `archive_emails`, `trash_emails`, `move_emails`, `mark_emails`, `save_draft`, `send_email`, `forward_email`, `send_draft`.
 
 ## Pravidlá, ktoré sa nesmú porušiť

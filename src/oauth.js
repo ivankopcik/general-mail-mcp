@@ -32,6 +32,11 @@ const safeEqual = (a, b) => crypto.timingSafeEqual(
   crypto.createHash('sha256').update(String(b)).digest(),
 );
 
+// Záznam udalostí prihlasovania do logu (bez hesiel a tokenov). Text od klienta (názov) sa čistí od riadiacich
+// znakov, aby sa do logu nedal podstrčiť falošný riadok.
+const log = (...a) => { if (config.logLevel !== 'silent') console.log(...a); };
+export const logSafe = (v, max = 60) => String(v ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, max);
+
 const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex');
 const rand = (n = 32) => crypto.randomBytes(n).toString('base64url');
 const now = () => Math.floor(Date.now() / 1000);
@@ -109,6 +114,8 @@ export class OwnerOAuthProvider {
         }
         store.data.clients[full.client_id] = full;
         store.save();
+        const hosts = [...new Set((full.redirect_uris || []).map(u => new URL(u).host))].join(', ');
+        log(`[oauth] nový klient ${this.clientLabel(full.client_id)} (presmerovanie na ${logSafe(hosts, 120)})`);
         return full;
       },
     };
@@ -208,6 +215,12 @@ export class OwnerOAuthProvider {
     this.failuresByKey.set(key, [...(this.failuresByKey.get(key) || []), t]);
   }
 
+  // Označenie klienta do logu: názov z registrácie a začiatok client_id (viac klientov môže mať rovnaký názov).
+  clientLabel(clientId) {
+    const c = this.store.data.clients[clientId];
+    return `${logSafe(c?.client_name || 'neznámy', 40)}(${logSafe(clientId || '?', 6)})`;
+  }
+
   // Krok 2: POST /oauth/login z formulára
   async handleLogin(req, res) {
     this.gc();
@@ -221,7 +234,10 @@ export class OwnerOAuthProvider {
     const back = new URL(params.redirectUri);
     if (params.state) back.searchParams.set('state', params.state);
 
+    const label = this.clientLabel(pending.clientId);
+    const ipText = logSafe(req.ip || req.socket?.remoteAddress || '?', 45);
     if (action === 'deny') {
+      log(`[prihlásenie] ${label}: zamietnuté vlastníkom (IP ${ipText})`);
       this.pending.delete(reqId);
       back.searchParams.set('error', 'access_denied');
       res.redirect(302, back.href);
@@ -233,6 +249,7 @@ export class OwnerOAuthProvider {
     const ownerKey = this.ownerKey(req);
     const key = ownerKey ? 'owner:' + ownerKey : 'ip:' + (req.ip || req.socket?.remoteAddress || '?');
     if (this.loginBlocked(key, { includeGlobal: !ownerKey })) {
+      log(`[prihlásenie] ${label}: zablokované, priveľa chybných pokusov (IP ${ipText}${ownerKey ? ', zapamätané zariadenie' : ''})`);
       res.status(429).type('html').send(messagePage('Príliš veľa pokusov', 'Prihlásenie je dočasne zablokované. Skús to o 15 minút.'));
       return;
     }
@@ -251,9 +268,11 @@ export class OwnerOAuthProvider {
     const ok = await this.checkPassword(password, { owner: !!ownerKey });
     if (!ok) {
       this.recordFailure(key, { global: !ownerKey });
+      log(`[prihlásenie] ${label}: nesprávne heslo (IP ${ipText}${ownerKey ? ', zapamätané zariadenie' : ''})`);
       await new Promise(r => setTimeout(r, 800));
       return page(401, 'Nesprávne heslo.');
     }
+    log(`[prihlásenie] ${label}: povolené, schránky: ${selected.join(', ')} (IP ${ipText}, ${ownerKey ? 'zapamätané zariadenie' : 'nové zariadenie'})`);
     // Cookie znova až po overení: prihlásenie novým heslom k schránke medzitým odhlási všetky zariadenia
     // (aj toto), vtedy treba vydať novú.
     this.rememberDevice(req, res);
@@ -347,10 +366,12 @@ export class OwnerOAuthProvider {
     // najprv načítaj aktuálny stav, inak by sme uložili starú kópiu a vrátili tokeny zrušené cez --revoke-all
     this.store.reload();
     const h = sha(token);
+    let removed = 0;
     for (const k of ['access', 'refresh']) {
-      if (this.store.data[k][h]?.clientId === client.client_id) delete this.store.data[k][h];
+      if (this.store.data[k][h]?.clientId === client.client_id) { delete this.store.data[k][h]; removed++; }
     }
     this.store.save();
+    if (removed) log(`[oauth] ${this.clientLabel(client.client_id)}: token zrušený klientom`);
   }
 
   // Odhlási všetky zariadenia (spúšťa sa z príkazového riadku: node src/server.js --revoke-all).

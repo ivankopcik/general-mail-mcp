@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ImapFlow } from 'imapflow';
-import { REPO, GM, GM2, OLD_MAILBOX_PASSWORD, serverEnv } from './lib.mjs';
+import { REPO, GM, GM2, OLD_MAILBOX_PASSWORD, LOGIN_PASSWORD, SETUP_TOKEN, serverEnv } from './lib.mjs';
 
 const CONTAINER = 'fbc-mail-mcp-test-greenmail';
 const IMAGE = 'greenmail/standalone:2.1.3';
@@ -55,7 +55,7 @@ function runNode(file, env) {
   return r.status === 0;
 }
 
-async function withServer({ name, port, seedSecrets, extraEnv = {} }, fn) {
+async function withServer({ name, port, seedSecrets, extraEnv = {}, logChecks }, fn) {
   const dataDir = path.join(tmp, name);
   fs.mkdirSync(dataDir, { recursive: true });
   if (seedSecrets) fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify(seedSecrets), { mode: 0o600 });
@@ -79,6 +79,13 @@ async function withServer({ name, port, seedSecrets, extraEnv = {} }, fn) {
       console.log(`\n--- log servera ${name} obsahuje chyby:\n${log}`);
       results.push([`${name}: log servera bez chýb`, false]);
     }
+    if (logChecks) {
+      console.log(`\n--- obsah logu servera (${name}):`);
+      for (const [check, ok] of logChecks(log)) {
+        console.log(ok ? '  OK  ' : '  FAIL', check);
+        results.push([`log ${name}: ${check}`, ok]);
+      }
+    }
   }
 }
 
@@ -96,7 +103,19 @@ try {
   }
 
   console.log('\n=== HTTP testy (OAuth, MCP nástroje) ===');
-  results.push(['http', await withServer({ name: 'http', port: 3999 }, env => runNode('http.test.mjs', env))]);
+  // HTTP testy so zapnutým logom: potom sa overí, čo sa do logu zapísalo (a čo nie)
+  const logChecks = log => [
+    ['volania nástrojov (klient, nástroj, schránka, výsledok)', /^\[nástroj\] test\([\w-]{6}\) list_accounts schránka=- ok \d+ms$/m.test(log) && /^\[nástroj\] test\([\w-]{6}\) list_emails schránka=druhy ok \d+ms$/m.test(log)],
+    ['chyba nástroja s kódom', /^\[nástroj\] .* list_emails schránka=ivan CHYBA unknown_account \d+ms$/m.test(log)],
+    ['povolené prihlásenie aj s vybranými schránkami', /^\[prihlásenie\] .*: povolené, schránky: druhy \(IP /m.test(log)],
+    ['nesprávne heslo', /^\[prihlásenie\] .*: nesprávne heslo \(IP /m.test(log)],
+    ['blokovanie po priveľa pokusoch', /^\[prihlásenie\] .*: zablokované, priveľa chybných pokusov/m.test(log)],
+    ['zamietnutie vlastníkom', /^\[prihlásenie\] .*: zamietnuté vlastníkom/m.test(log)],
+    ['registrácia nového klienta', /^\[oauth\] nový klient .*\(presmerovanie na localhost\)$/m.test(log)],
+    ['žiadne heslá ani SETUP_TOKEN', ![LOGIN_PASSWORD, GM.pass, GM2.pass, OLD_MAILBOX_PASSWORD, SETUP_TOKEN].some(s => log.includes(s))],
+    ['názov klienta s novým riadkom nevytvorí falošný riadok', log.includes('FALOŠNÝ') && !/^\[prihlásenie\] FALOŠNÝ/m.test(log)],
+  ];
+  results.push(['http', await withServer({ name: 'http', port: 3999, extraEnv: { LOG_LEVEL: 'info' }, logChecks }, env => runNode('http.test.mjs', env))]);
 
   for (const mode of ['setup', 'login']) {
     console.log(`\n=== Zmena hesla k schránke (${mode}) ===`);

@@ -32,7 +32,11 @@ const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true,
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const SEND = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
-export function buildServer(accounts) {
+const log = (...a) => { if (config.logLevel !== 'silent') console.log(...a); };
+const logSafe = (v, max = 60) => String(v ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, max);
+
+// client: označenie pripojenia do logu, napr. "ChatGPT(ab12cd)"
+export function buildServer(accounts, { client = '?' } = {}) {
   const accountIds = accounts.all().map(a => a.id);
   const account = z.string().optional()
     .describe(`Účet (id alebo e-mail). Dostupné: ${accountIds.join(', ')}. Predvolený: ${accounts.defaultId}`);
@@ -49,6 +53,28 @@ export function buildServer(accounts) {
         + 'mail_url otvorí mail v Apple Mail (Mac, iPhone).',
     },
   );
+
+  // Každé volanie nástroja jeden riadok v logu: klient, nástroj, schránka, výsledok, trvanie.
+  // Bez obsahu mailov, adries, predmetov a parametrov (okrem schránky).
+  const register = server.registerTool.bind(server);
+  server.registerTool = (name, def, handler) => register(name, def, async (args, extra) => {
+    const started = Date.now();
+    const account = def.inputSchema?.account ? (args?.account || accounts.defaultId) : '-';
+    let result;
+    try {
+      result = await handler(args, extra);
+      return result;
+    } finally {
+      let status = 'ok';
+      if (!result) status = 'CHYBA výnimka';
+      else if (result.isError) {
+        let code = 'error';
+        try { code = JSON.parse(result.content[0].text).error; } catch {}
+        status = 'CHYBA ' + code;
+      }
+      log(`[nástroj] ${client} ${name} schránka=${logSafe(account)} ${logSafe(status)} ${Date.now() - started}ms`);
+    }
+  });
 
   server.registerTool('list_accounts', {
     title: 'Zoznam účtov',
