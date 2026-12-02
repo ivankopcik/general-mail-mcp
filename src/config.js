@@ -18,6 +18,23 @@ function opt(name, def) {
   return v === undefined || v === '' ? def : String(v).trim();
 }
 
+// Číselná premenná prostredia. Preklep (napr. "40/h") by dal NaN a s NaN každé porovnanie vráti false,
+// takže by sa potichu vyplo obmedzenie odosielania alebo expirácia tokenov. Preto radšej server nespustíme.
+function num(name, def, { min = 1, max = Number.MAX_SAFE_INTEGER, int = false } = {}) {
+  const raw = opt(name, String(def));
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < min || n > max || (int && !Number.isInteger(n))) {
+    fail(`${name}="${raw}" nie je platné číslo (${int ? 'celé číslo ' : ''}od ${min}${max < Number.MAX_SAFE_INTEGER ? ` do ${max}` : ''})`);
+  }
+  return n;
+}
+
+function port(v, def, where) {
+  const n = Number(v === undefined || v === null || v === '' ? def : v);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) fail(`${where}: neplatný port "${v}"`);
+  return n;
+}
+
 function asBool(v, def) {
   if (v === undefined || v === null || v === '') return def;
   if (typeof v === 'boolean') return v;
@@ -52,25 +69,26 @@ function normalizeAccount(raw, index) {
 
   let smtp = null;
   if (raw.smtp && raw.smtp.host) {
-    const port = Number(raw.smtp.port || 465);
+    const smtpPort = port(raw.smtp.port, 465, where + '.smtp.port');
     smtp = {
       host: String(raw.smtp.host),
-      port,
-      secure: asBool(raw.smtp.secure, port === 465),
+      port: smtpPort,
+      secure: asBool(raw.smtp.secure, smtpPort === 465),
       user: String(raw.smtp.user || imapUser),
       pass: secret(raw.smtp, 'password', where + '.smtp'), // prázdne = rovnaké ako IMAP
       rejectUnauthorized: asBool(raw.smtp.tls_verify, true),
     };
   }
 
+  const imapPort = port(imap.port, 993, where + '.imap.port');
   return {
     id,
     email,
     name: String(raw.name || ''),
     imap: {
       host: String(imap.host),
-      port: Number(imap.port || 993),
-      secure: asBool(imap.secure, Number(imap.port || 993) === 993),
+      port: imapPort,
+      secure: asBool(imap.secure, imapPort === 993),
       user: imapUser,
       pass: imapPass,
       rejectUnauthorized: asBool(imap.tls_verify, true),
@@ -111,7 +129,8 @@ function loadAccounts() {
       id: opt('ACCOUNT_ID', ''),
       email: opt('ACCOUNT_EMAIL', process.env.IMAP_USER),
       name: opt('ACCOUNT_NAME', ''),
-      imap: { host: process.env.IMAP_HOST, port: opt('IMAP_PORT', 993), user: process.env.IMAP_USER, password_env: 'IMAP_PASSWORD' },
+      // bez IMAP_PASSWORD sa heslo zadá cez /setup (ak je nastavený SETUP_TOKEN)
+      imap: { host: process.env.IMAP_HOST, port: opt('IMAP_PORT', 993), user: process.env.IMAP_USER, password_env: process.env.IMAP_PASSWORD ? 'IMAP_PASSWORD' : undefined },
       smtp: process.env.SMTP_HOST ? { host: process.env.SMTP_HOST, port: opt('SMTP_PORT', 465), user: opt('SMTP_USER', ''), password_env: process.env.SMTP_PASSWORD ? 'SMTP_PASSWORD' : undefined } : null,
     }];
   }
@@ -134,7 +153,7 @@ const defaultAccount = opt('DEFAULT_ACCOUNT', accounts[0].id);
 if (!accounts.some(a => a.id === defaultAccount)) fail(`DEFAULT_ACCOUNT "${defaultAccount}" nie je v zozname účtov`);
 
 export const config = {
-  port: Number(opt('PORT', '3000')),
+  port: num('PORT', 3000, { max: 65535, int: true }),
   publicUrl,
   mcpUrl: publicUrl + '/mcp',
   serverName: opt('SERVER_NAME', 'FBC Mail'),
@@ -142,10 +161,11 @@ export const config = {
   dataDir: opt('DATA_DIR', '/data'),
   allowedRedirectHosts: opt('ALLOWED_REDIRECT_HOSTS', 'claude.ai,claude.com,localhost,127.0.0.1')
     .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
-  accessTokenTtl: Number(opt('ACCESS_TOKEN_TTL_HOURS', '24')) * 3600,
-  refreshTokenTtl: Number(opt('REFRESH_TOKEN_TTL_DAYS', '180')) * 86400,
-  sendLimitPerHour: Number(opt('SEND_LIMIT_PER_HOUR', '40')),
-  maxAttachmentBytes: Number(opt('MAX_ATTACHMENT_MB', '20')) * 1024 * 1024,
+  accessTokenTtl: Math.round(num('ACCESS_TOKEN_TTL_HOURS', 24, { max: 24 * 365 }) * 3600),
+  refreshTokenTtl: Math.round(num('REFRESH_TOKEN_TTL_DAYS', 180, { max: 3650 }) * 86400),
+  sendLimitPerHour: num('SEND_LIMIT_PER_HOUR', 40, { min: 0, max: 10000, int: true }), // 0 = odosielanie vypnuté
+  maxAttachmentBytes: Math.round(num('MAX_ATTACHMENT_MB', 20, { max: 100 }) * 1024 * 1024),
+  trustProxyHops: num('TRUST_PROXY_HOPS', 1, { min: 0, max: 10, int: true }),
   accounts,
   defaultAccount,
   logLevel: opt('LOG_LEVEL', 'info'),

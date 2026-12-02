@@ -14,6 +14,20 @@ const PENDING_TTL_MS = 15 * 60 * 1000;
 const SCOPES = ['mail'];
 const OWNER_COOKIE = 'fbc_owner';
 
+// Ochrana proti hádaniu hesla. Okno 15 minút.
+const FAIL_WINDOW_MS = 15 * 60 * 1000;
+const MAX_FAILURES_PER_IP = 5;   // jedna IP adresa
+const MAX_FAILURES_GLOBAL = 50;  // spolu, proti hádaniu z mnohých adries
+// Neznáme heslo overujeme aj na IMAP serveri schránky. Neúspešné pokusy tam obmedzíme, aby poskytovateľ
+// (fail2ban) nezablokoval IP adresu servera alebo samotnú schránku.
+const IMAP_CHECK_WINDOW_MS = 60 * 60 * 1000;
+const MAX_IMAP_CHECK_FAILURES = 3;
+
+const safeEqual = (a, b) => crypto.timingSafeEqual(
+  crypto.createHash('sha256').update(String(a)).digest(),
+  crypto.createHash('sha256').update(String(b)).digest(),
+);
+
 const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex');
 const rand = (n = 32) => crypto.randomBytes(n).toString('base64url');
 const now = () => Math.floor(Date.now() / 1000);
@@ -61,8 +75,11 @@ export class OwnerOAuthProvider {
     this.store = new Store(path.join(config.dataDir, 'oauth.json'));
     this.codes = new Map();    // code -> {...}
     this.pending = new Map();  // reqId -> {clientId, params, expires}
-    this.failures = [];        // časy neúspešných prihlásení (globálna ochrana proti hádaniu hesla)
-    this.verifyMailboxPassword = null; // nastaví server.js: overí heslo k schránke cez IMAP
+    this.failures = [];             // časy neúspešných prihlásení (všetky adresy spolu)
+    this.failuresByIp = new Map();  // ip -> časy neúspešných prihlásení
+    this.imapCheckFailures = [];    // časy neúspešných overení hesla na IMAP serveri
+    // nastaví server.js: { matchesKnown(pw) – lokálne porovnanie s uloženým heslom, verifyRemote(pw) – overenie na IMAP }
+    this.mailboxPassword = null;
     const store = this.store;
 
     this.clientsStore = {
@@ -122,11 +139,40 @@ export class OwnerOAuthProvider {
 
   async checkPassword(password) {
     if (typeof password !== 'string' || !password) return false;
-    if (crypto.timingSafeEqual(Buffer.from(sha(password), 'hex'), Buffer.from(sha(config.loginPassword), 'hex'))) return true;
-    if (this.verifyMailboxPassword) {
-      try { return await this.verifyMailboxPassword(password); } catch { return false; }
+    if (safeEqual(password, config.loginPassword)) return true;
+    const mp = this.mailboxPassword;
+    if (!mp) return false;
+    try { if (mp.matchesKnown?.(password)) return true; } catch {}
+    if (!mp.verifyRemote) return false;
+    // Overenie na IMAP serveri len v obmedzenom počte. Pokus rezervujeme ešte pred await,
+    // aby súbežné požiadavky nepreskočili limit; pri úspechu rezerváciu vrátime.
+    const since = Date.now() - IMAP_CHECK_WINDOW_MS;
+    this.imapCheckFailures = this.imapCheckFailures.filter(t => t > since);
+    if (this.imapCheckFailures.length >= MAX_IMAP_CHECK_FAILURES) return false;
+    const slot = Date.now();
+    this.imapCheckFailures.push(slot);
+    let ok = false;
+    try { ok = await mp.verifyRemote(password); } catch { ok = false; }
+    if (ok) {
+      const i = this.imapCheckFailures.indexOf(slot);
+      if (i >= 0) this.imapCheckFailures.splice(i, 1);
     }
-    return false;
+    return ok;
+  }
+
+  // Zablokované je prihlásenie heslom, ak z tejto IP (alebo celkovo) prišlo priveľa chybných pokusov.
+  loginBlocked(ip) {
+    const since = Date.now() - FAIL_WINDOW_MS;
+    this.failures = this.failures.filter(t => t > since);
+    const mine = (this.failuresByIp.get(ip) || []).filter(t => t > since);
+    if (mine.length) this.failuresByIp.set(ip, mine); else this.failuresByIp.delete(ip);
+    return mine.length >= MAX_FAILURES_PER_IP || this.failures.length >= MAX_FAILURES_GLOBAL;
+  }
+
+  recordFailure(ip) {
+    const t = Date.now();
+    this.failures.push(t);
+    this.failuresByIp.set(ip, [...(this.failuresByIp.get(ip) || []), t]);
   }
 
   // Krok 2: POST /oauth/login z formulára
@@ -149,18 +195,18 @@ export class OwnerOAuthProvider {
       return;
     }
 
-    // ochrana proti hádaniu: max 10 chybných pokusov za 15 minút (globálne)
-    const windowStart = Date.now() - 15 * 60 * 1000;
-    this.failures = this.failures.filter(t => t > windowStart);
-    if (this.failures.length >= 10) {
+    // Zapamätané zariadenie vlastníka heslo nezadáva, preto sa naň blokovanie nevzťahuje
+    // (inak by ktokoľvek mohol chybnými pokusmi zablokovať vlastníka).
+    const owner = this.isOwner(req);
+    const ip = req.ip || req.socket?.remoteAddress || '?';
+    if (!owner && this.loginBlocked(ip)) {
       res.status(429).type('html').send(messagePage('Príliš veľa pokusov', 'Prihlásenie je dočasne zablokované. Skús to o 15 minút.'));
       return;
     }
 
-    const owner = this.isOwner(req);
     const ok = owner || await this.checkPassword(password);
     if (!ok) {
-      this.failures.push(Date.now());
+      this.recordFailure(ip);
       await new Promise(r => setTimeout(r, 800));
       res.status(401).type('html').send(loginPage({ reqId, clientName: this.store.data.clients[pending.clientId]?.client_name || 'Claude', error: 'Nesprávne heslo.' }));
       return;
@@ -192,6 +238,7 @@ export class OwnerOAuthProvider {
     this.codes.delete(code);
     if (!c || c.clientId !== client.client_id || c.expires < Date.now()) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
     if (redirectUri && redirectUri !== c.redirectUri) throw new InvalidGrantError('redirect_uri nesedí');
+    this.store.reload();
     return this.issue(client.client_id, c.scopes, c.resource);
   }
 
@@ -200,12 +247,13 @@ export class OwnerOAuthProvider {
     const h = sha(refreshToken);
     const r = this.store.data.refresh[h];
     if (!r || r.clientId !== client.client_id || r.expiresAt < now()) throw new InvalidGrantError('Neplatný refresh token');
-    delete this.store.data.refresh[h]; // rotácia
+    delete this.store.data.refresh[h]; // rotácia: starý refresh token prestane platiť
+    // issue() už znova nenačítava súbor, inak by mohol vrátiť práve zmazaný refresh token
     return this.issue(client.client_id, r.scopes, r.resource);
   }
 
+  // Volajúci musí tesne predtým zavolať store.reload() (bez await medzi tým), aby sa neprepísali zmeny iného procesu.
   issue(clientId, scopes, resource) {
-    this.store.reload();
     this.store.prune();
     const access = rand(32);
     const refresh = rand(32);
@@ -230,6 +278,8 @@ export class OwnerOAuthProvider {
   }
 
   async revokeToken(client, { token }) {
+    // najprv načítaj aktuálny stav, inak by sme uložili starú kópiu a vrátili tokeny zrušené cez --revoke-all
+    this.store.reload();
     const h = sha(token);
     for (const k of ['access', 'refresh']) {
       if (this.store.data[k][h]?.clientId === client.client_id) delete this.store.data[k][h];
@@ -237,11 +287,13 @@ export class OwnerOAuthProvider {
     this.store.save();
   }
 
-  // Odhlási všetky zariadenia (spúšťa sa z príkazového riadku: node src/server.js --revoke-all)
+  // Odhlási všetky zariadenia (spúšťa sa z príkazového riadku: node src/server.js --revoke-all).
+  // Zruší aj zapamätané zariadenia, inak by sa z nich dalo znova pripojiť bez hesla.
   revokeAll() {
     this.store.reload();
     this.store.data.access = {};
     this.store.data.refresh = {};
+    this.store.data.owner = {};
     this.store.save();
   }
 
@@ -249,6 +301,8 @@ export class OwnerOAuthProvider {
     const t = Date.now();
     for (const [k, v] of this.codes) if (v.expires < t) this.codes.delete(k);
     for (const [k, v] of this.pending) if (v.expires < t) this.pending.delete(k);
+    const since = t - FAIL_WINDOW_MS;
+    for (const [ip, list] of this.failuresByIp) if (!list.some(x => x > since)) this.failuresByIp.delete(ip);
   }
 }
 

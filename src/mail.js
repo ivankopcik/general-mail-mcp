@@ -7,10 +7,12 @@ import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposerModule from 'nodemailer/lib/mail-composer';
+import addressparserModule from 'nodemailer/lib/addressparser';
 import { config } from './config.js';
 import { getPassword } from './secrets.js';
 
 const MailComposer = MailComposerModule.default || MailComposerModule;
+const addressparser = addressparserModule.default || addressparserModule;
 
 const MAX_SOURCE_BYTES = 6 * 1024 * 1024;
 const IDLE_CLOSE_MS = 90 * 1000;
@@ -36,7 +38,10 @@ export function mailUrl(messageId) {
 
 const addr = a => (a ? { name: a.name || '', email: (a.address || '').toLowerCase() } : null);
 const addrList = list => (list || []).map(addr).filter(a => a && a.email);
-const fmtAddr = a => (a.name ? `${a.name} <${a.email}>` : a.email);
+// Meno so špeciálnymi znakmi (úvodzovky, zátvorky, <>, ;, @ …) musí byť v úvodzovkách,
+// inak ho parser pri odosielaní rozbije, alebo dokonca vezme adresu z mena (napr. "Ján <x@y.sk>").
+const fmtName = n => (/[()<>[\]:;@\\,."]/.test(n) ? '"' + n.replace(/(["\\])/g, '\\$1') + '"' : n);
+const fmtAddr = a => (a.name ? `${fmtName(a.name.replace(/[\r\n]+/g, ' '))} <${a.email}>` : a.email);
 
 function hasAttachments(node) {
   if (!node) return false;
@@ -47,13 +52,31 @@ function hasAttachments(node) {
   return (node.childNodes || []).some(hasAttachments);
 }
 
+// IMAP UID je kladné celé číslo. Reťazce prijímame len ako čisté číslice ("1e1" ani "0x10" nie).
+function parseUid(x) {
+  if (typeof x === 'number') return Number.isSafeInteger(x) && x > 0 ? x : null;
+  const s = String(x ?? '').trim();
+  if (!/^\d{1,10}$/.test(s)) return null;
+  const n = Number(s);
+  return n > 0 && n <= 4294967295 ? n : null;
+}
+
 function parseUidList(ids) {
   const out = [];
   for (const x of Array.isArray(ids) ? ids : [ids]) {
-    const n = Number(x);
-    if (Number.isInteger(n) && n > 0) out.push(n);
+    const n = parseUid(x);
+    if (n) out.push(n);
   }
   return [...new Set(out)];
+}
+
+// Pozná server danú schopnosť? IMAP4rev2 (RFC 9051) má MOVE aj UIDPLUS v základe.
+function hasCapability(c, cap) {
+  const caps = c?.capabilities;
+  if (!caps) return false;
+  if (caps.has(cap)) return true;
+  const rev2 = c.enabled?.has?.('IMAP4REV2') || (caps.has('IMAP4rev2') && !caps.has('IMAP4rev1'));
+  return !!rev2 && ['MOVE', 'UIDPLUS'].includes(cap);
 }
 
 function toDate(s, field) {
@@ -93,9 +116,25 @@ function cleanList(v) {
   return (Array.isArray(v) ? v : String(v).split(/[,;]/)).map(s => String(s).trim()).filter(Boolean);
 }
 
+// Adresy pre SMTP obálku. Rozparsuje rovnako ako nodemailer hlavičku (úvodzovky, skupiny, viac adries
+// v jednom reťazci), aby obálka vždy sedela s hlavičkami To/Cc/Bcc.
+function envelopeAddresses(list) {
+  const out = [];
+  for (const s of list) {
+    const parsed = addressparser(String(s), { flatten: true });
+    if (!parsed.length) throw new MailError(`Neplatná adresa príjemcu: ${s}`, 'invalid_argument');
+    for (const p of parsed) {
+      const a = String(p.address || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+$/.test(a)) throw new MailError(`Neplatná adresa príjemcu: ${s}`, 'invalid_argument');
+      out.push(a);
+    }
+  }
+  return out;
+}
+
 function emailOf(s) {
-  const m = String(s).match(/<([^>]+)>/);
-  return (m ? m[1] : String(s)).trim().toLowerCase();
+  const [p] = addressparser(String(s), { flatten: true });
+  return String(p?.address || s).trim().toLowerCase();
 }
 
 function withSignature(body, signature, use) {
@@ -118,6 +157,7 @@ export class Account {
     this.client = null;
     this.connecting = null;
     this.idleTimer = null;
+    this.busy = 0; // počet práve bežiacich operácií nad IMAP spojením
     this.special = null;
     this.lastError = null;
     this.sendLog = [];
@@ -236,10 +276,25 @@ export class Account {
     return c;
   }
 
+  // Spojenie sa zavrie po IDLE_CLOSE_MS nečinnosti. Kým beží nejaká operácia, časovač nebeží,
+  // aby sa spojenie nezavrelo uprostred dlhého čítania alebo presunu.
   touch() {
     clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => this.close().catch(() => {}), IDLE_CLOSE_MS);
+    this.idleTimer = null;
+    if (this.busy > 0) return;
+    this.idleTimer = setTimeout(() => { if (!this.busy) this.close().catch(() => {}); }, IDLE_CLOSE_MS);
     this.idleTimer.unref?.();
+  }
+
+  // Spustí fn s IMAP spojením a počas behu drží spojenie otvorené.
+  async withClient(fn) {
+    this.busy++;
+    try {
+      return await fn(await this.getClient());
+    } finally {
+      this.busy--;
+      this.touch();
+    }
   }
 
   async close() {
@@ -250,32 +305,37 @@ export class Account {
 
   // Spustí fn nad otvoreným priečinkom. Pri výpadku spojenia raz zopakuje (len ak retry).
   async withMailbox(path, { readOnly = true, retry = true } = {}, fn) {
-    for (let attempt = 0; ; attempt++) {
-      const c = await this.getClient();
-      let lock;
-      try {
-        lock = await c.getMailboxLock(path, { readOnly, acquireTimeout: 60000 });
-      } catch (err) {
-        if (err.mailboxMissing) throw new MailError(`[${this.id}] Priečinok "${path}" neexistuje.`, 'mailbox_not_found');
-        if (attempt === 0 && isConnectionError(err)) { await this.close(); continue; }
-        throw err;
+    this.busy++;
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const c = await this.getClient();
+        let lock;
+        try {
+          lock = await c.getMailboxLock(path, { readOnly, acquireTimeout: 60000 });
+        } catch (err) {
+          if (err.mailboxMissing) throw new MailError(`[${this.id}] Priečinok "${path}" neexistuje.`, 'mailbox_not_found');
+          if (attempt === 0 && isConnectionError(err)) { await this.close(); continue; }
+          throw err;
+        }
+        try {
+          return await fn(c);
+        } catch (err) {
+          if (retry && attempt === 0 && isConnectionError(err)) { lock.release(); lock = null; await this.close(); continue; }
+          throw err;
+        } finally {
+          lock?.release();
+        }
       }
-      try {
-        return await fn(c);
-      } catch (err) {
-        if (retry && attempt === 0 && isConnectionError(err)) { lock.release(); lock = null; await this.close(); continue; }
-        throw err;
-      } finally {
-        lock?.release();
-      }
+    } finally {
+      this.busy--;
+      this.touch();
     }
   }
 
   // ----- priečinky -----
 
   async listMailboxes({ withCounts = true } = {}) {
-    const c = await this.getClient();
-    const list = await c.list(withCounts ? { statusQuery: { messages: true, unseen: true } } : {});
+    const list = await this.withClient(c => c.list(withCounts ? { statusQuery: { messages: true, unseen: true } } : {}));
     this.rememberSpecial(list);
     return list.map(b => ({
       path: b.path,
@@ -432,6 +492,11 @@ export class Account {
     if (destination === mailbox) throw new MailError('Cieľ je rovnaký ako zdroj.', 'invalid_argument');
 
     return this.withMailbox(mailbox, { readOnly: false, retry: false }, async c => {
+      // Bez MOVE robí imapflow presun cez COPY + EXPUNGE. Bez UIDPLUS by EXPUNGE natrvalo zmazal
+      // aj iné maily označené \Deleted v zdrojovom priečinku, preto taký presun radšej odmietneme.
+      if (!hasCapability(c, 'MOVE') && !hasCapability(c, 'UIDPLUS')) {
+        throw new MailError(`[${this.id}] IMAP server nepodporuje MOVE ani UIDPLUS, presun by nebol bezpečný.`, 'unsupported');
+      }
       const existing = new Set((await c.search({ uid: uids.join(',') }, { uid: true })) || []);
       const toMove = uids.filter(u => existing.has(u));
       let uidMap = null;
@@ -538,39 +603,50 @@ export class Account {
       messageId: `<${crypto.randomUUID()}@${this.acc.email.split('@')[1]}>`,
     }, { keepBcc: true });
 
-    const c = await this.getClient();
-    const res = await c.append(drafts, raw, ['\\Draft', '\\Seen']);
+    const res = await this.withClient(c => c.append(drafts, raw, ['\\Draft', '\\Seen']));
     return { account: this.id, saved: true, mailbox: drafts, id: res?.uid ?? null, to: toList, cc: ccList, subject: finalSubject, in_reply_to: ctx?.inReplyTo || null };
   }
 
   // ----- odosielanie -----
 
-  checkSendAllowed(recipientCount) {
+  // Overí, či sa smie odoslať, a rezervuje miesto v hodinovom limite. Volá sa synchrónne tesne pred
+  // odoslaním (bez await medzi kontrolou a rezerváciou), takže súbežné odoslania limit neobídu.
+  // Vráti rezerváciu, ktorú treba pri neúspechu uvoľniť cez releaseSendSlot().
+  reserveSendSlot(recipientCount) {
     this.requirePassword();
     if (!this.acc.canSend) throw new MailError(`[${this.id}] Odosielanie nie je pre tento účet zapnuté (chýba smtp v accounts.json).`, 'send_disabled');
     if (!recipientCount) throw new MailError('Chýba príjemca.', 'invalid_argument');
     if (recipientCount > 50) throw new MailError('Najviac 50 príjemcov na jeden mail.', 'invalid_argument');
     const hourAgo = Date.now() - 3600 * 1000;
-    this.sendLog = this.sendLog.filter(t => t > hourAgo);
+    this.sendLog = this.sendLog.filter(t => t.at > hourAgo);
     if (this.sendLog.length >= config.sendLimitPerHour) {
       throw new MailError(`[${this.id}] Dosiahnutý limit ${config.sendLimitPerHour} odoslaných mailov za hodinu (SEND_LIMIT_PER_HOUR).`, 'rate_limited');
     }
+    const slot = { at: Date.now() };
+    this.sendLog.push(slot);
+    return slot;
+  }
+
+  releaseSendSlot(slot) {
+    const i = this.sendLog.indexOf(slot);
+    if (i >= 0) this.sendLog.splice(i, 1);
   }
 
   async deliver(opts) {
-    const recipients = [...cleanList(opts.to), ...cleanList(opts.cc), ...cleanList(opts.bcc)];
-    this.checkSendAllowed(recipients.length);
+    const recipients = envelopeAddresses([...cleanList(opts.to), ...cleanList(opts.cc), ...cleanList(opts.bcc)]);
+    const slot = this.reserveSendSlot(recipients.length);
     const messageId = opts.messageId || `<${crypto.randomUUID()}@${this.acc.email.split('@')[1]}>`;
     const date = opts.date || new Date();
     const full = { ...opts, from: this.fromHeader(), messageId, date };
 
     let info;
     try {
-      info = await this.transport.sendMail({ ...full, envelope: { from: this.acc.email, to: recipients.map(emailOf) } });
+      info = await this.transport.sendMail({ ...full, envelope: { from: this.acc.email, to: recipients } });
     } catch (err) {
+      this.releaseSendSlot(slot);
       throw new MailError(`[${this.id}] SMTP server mail neprijal: ${err.message}`, 'send_failed');
     }
-    this.sendLog.push(Date.now());
+    slot.at = Date.now();
     log(`[${this.id}] odoslané ${messageId} -> ${recipients.length} príjemcov`);
 
     let savedTo = null;
@@ -579,8 +655,7 @@ export class Account {
       try {
         const sent = await this.specialMailbox('sent');
         const raw = await this.buildRaw(full, { keepBcc: true });
-        const c = await this.getClient();
-        await c.append(sent, raw, ['\\Seen']);
+        await this.withClient(c => c.append(sent, raw, ['\\Seen']));
         savedTo = sent;
       } catch (err) {
         saveError = err.message;
@@ -653,8 +728,10 @@ export class Account {
 
   // Odošle existujúci koncept z Konceptov a koncept potom odstráni (ako Apple Mail).
   async sendDraft({ id }) {
+    const uid = parseUid(id);
+    if (!uid) throw new MailError('Zadaj platné id konceptu.', 'invalid_argument');
     const drafts = await this.specialMailbox('drafts');
-    const d = await this.getOne(id, drafts, { max_chars: 200000, withContent: true });
+    const d = await this.getOne(uid, drafts, { max_chars: 200000, withContent: true });
     const p = d._parsed;
     const list = v => addrList(v?.value).map(fmtAddr);
     const result = await this.deliver({
@@ -666,13 +743,17 @@ export class Account {
       references: p.references || undefined,
       attachments: (p.attachments || []).map(a => ({ filename: a.filename, content: a.content, contentType: a.contentType, cid: a.cid || undefined })),
     });
+    // Jediné povolené trvalé zmazanie: práve odoslaný koncept. Len cez UID EXPUNGE (UIDPLUS),
+    // obyčajný EXPUNGE by zmazal aj všetky ostatné maily označené \Deleted v Konceptoch.
     let draftRemoved = false;
+    let draftRemoveError = null;
     try {
       await this.withMailbox(drafts, { readOnly: false, retry: false }, async c => {
-        await c.messageDelete(String(id), { uid: true });
+        if (!hasCapability(c, 'UIDPLUS')) throw new MailError('IMAP server nepodporuje UIDPLUS, koncept som nechal v Konceptoch.', 'unsupported');
+        if (!(await c.messageDelete(String(uid), { uid: true }))) throw new MailError('Koncept sa nepodarilo odstrániť.', 'delete_failed');
       });
       draftRemoved = true;
-    } catch { /* koncept ostane, mail je však odoslaný */ }
+    } catch (err) { draftRemoveError = err.message; /* koncept ostane, mail je však odoslaný */ }
     if (p.inReplyTo) {
       // označ pôvodný mail v INBOX ako zodpovedaný, ak ho nájdeme
       try {
@@ -682,15 +763,14 @@ export class Account {
         });
       } catch { /* nevadí */ }
     }
-    return { ...result, draft_removed: draftRemoved, subject: p.subject || '' };
+    return { ...result, draft_removed: draftRemoved, draft_remove_error: draftRemoveError, subject: p.subject || '' };
   }
 
   async health() {
     const out = { account: this.id, email: this.acc.email };
     if (!this.hasPassword()) return { ...out, imap: 'not_configured', smtp: 'not_configured' };
     try {
-      const c = await this.getClient();
-      await c.noop();
+      await this.withClient(c => c.noop());
       out.imap = 'ok';
     } catch (err) {
       out.imap = 'error'; out.imap_error = err.message;

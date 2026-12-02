@@ -14,27 +14,38 @@ const provider = new OwnerOAuthProvider();
 
 if (process.argv.includes('--revoke-all')) {
   provider.revokeAll();
-  console.log('Všetky tokeny zrušené. Každé zariadenie sa musí znova prihlásiť.');
+  console.log('Všetky tokeny aj zapamätané zariadenia zrušené. Každé zariadenie sa musí znova prihlásiť heslom.');
   process.exit(0);
 }
 
 const accounts = new Accounts(config.accounts);
 
-// Prihlásenie Claude aj heslom k (predvolenej) schránke: overí sa priamo na IMAP serveri.
-provider.verifyMailboxPassword = async password => {
-  const acc = accounts.get();
-  const r = await acc.testCredentials(password);
-  if (r.imap !== 'ok') return false;
-  if (!acc.acc.imap.pass && acc.imapPass() !== password) {
-    setPasswords(acc.id, { imap: password });
-    await acc.close().catch(() => {});
-    console.log(`[login] heslo k schránke ${acc.id} overené a uložené`);
-  }
-  return true;
+// Prihlásenie Claude aj heslom k (predvolenej) schránke.
+// Známe (už overené) heslo porovnáme lokálne, IMAP server sa pýtame len na neznáme heslo
+// a len v obmedzenom počte (stráži OwnerOAuthProvider.checkPassword).
+provider.mailboxPassword = {
+  matchesKnown: password => {
+    const known = accounts.get().imapPass();
+    if (!known) return false;
+    const a = crypto.createHash('sha256').update(String(password)).digest();
+    const b = crypto.createHash('sha256').update(String(known)).digest();
+    return crypto.timingSafeEqual(a, b);
+  },
+  verifyRemote: async password => {
+    const acc = accounts.get();
+    const r = await acc.testCredentials(password);
+    if (r.imap !== 'ok') return false;
+    if (!acc.acc.imap.pass && acc.imapPass() !== password) {
+      setPasswords(acc.id, { imap: password });
+      await acc.close().catch(() => {});
+      console.log(`[login] heslo k schránke ${acc.id} overené a uložené`);
+    }
+    return true;
+  },
 };
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS || 1));
+app.set('trust proxy', config.trustProxyHops);
 
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -66,8 +77,11 @@ const bearer = requireBearerAuth({
   resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(new URL(config.mcpUrl)),
 });
 
+// Prílohy prichádzajú ako base64 v JSON (o 4/3 väčšie), plus text mailu a JSON-RPC obal.
+const mcpBodyLimit = Math.ceil(config.maxAttachmentBytes * 4 / 3) + 2 * 1024 * 1024;
+
 // MCP endpoint (Streamable HTTP, bezstavový režim)
-app.post('/mcp', bearer, express.json({ limit: '2mb' }), async (req, res) => {
+app.post('/mcp', bearer, express.json({ limit: mcpBodyLimit }), async (req, res) => {
   const server = buildServer(accounts);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => { transport.close(); server.close(); });

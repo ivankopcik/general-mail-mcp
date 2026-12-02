@@ -43,6 +43,7 @@ Testy v repozitári nie sú (pôvodná sada 49 testov proti Dovecotu v Dockeri s
   3. Počkaj, kým `/healthz` vráti `{"ok":true,"waiting_for_code":true}`, a nahraj `curl -H "x-token: …" --data-binary @bundle.tgz https://mail-mcp.demo.forbestclients.com/__bundle`.
   4. Over `/healthz` → `{"ok":true,"server":"FBC Mail"}`. Zmena na produkcii vyžaduje súhlas Ivana.
 - Verzia v gite (commit `1fce3df`) zodpovedá nasadenému bundlu so sha256 `9e678ef92d8845475518ad329b15d9fa7663c991b1506f356eb8c68f5f53811c`.
+- Opravy z code review (december 2026, vetva `fix/code-review`) ešte nie sú nasadené. Pred nasadením over, že číselné premenné v produkčnom compose (`SEND_LIMIT_PER_HOUR`, `MAX_ATTACHMENT_MB`, `*_TTL_*`, `TRUST_PROXY_HOPS`, porty) prejdú novou validáciou, inak server nenaštartuje.
 
 ## Stav (december 2026)
 
