@@ -99,7 +99,16 @@ await section('[U6] OAuth: overenie hesla na IMAP je obmedzené, známe heslo sa
   let n = 0;
   p2.mailboxPassword = { matchesKnown: () => false, verifyRemote: async pw => { n++; return pw === 'dobre'; } };
   for (let i = 0; i < 5; i++) await p2.checkPassword('dobre');
-  check('úspešné overenia na IMAP limit nevyčerpajú', n === 5 && p2.imapCheckFailures.length === 0, `n=${n} f=${p2.imapCheckFailures.length}`);
+  const used = (p2.imapCheckFailures.get('global') || []).length;
+  check('úspešné overenia na IMAP limit nevyčerpajú', n === 5 && used === 0, `n=${n} f=${used}`);
+
+  // cudzie pokusy vyčerpajú spoločný limit, zapamätané zariadenie má vlastný
+  const p4 = new OwnerOAuthProvider();
+  let calls = 0;
+  p4.mailboxPassword = { matchesKnown: () => false, verifyRemote: async pw => { calls++; return pw === 'nove-heslo'; } };
+  for (let i = 0; i < 3; i++) await p4.checkPassword('zle' + i);
+  check('po 3 cudzích pokusoch sa nové heslo na IMAP už neoverí', (await p4.checkPassword('nove-heslo')) === false && calls === 3);
+  check('zapamätané zariadenie má vlastný limit overení a nové heslo overí', (await p4.checkPassword('nove-heslo', { imapBudget: 'owner:abc' })) === true && calls === 4);
 
   const p3 = new OwnerOAuthProvider();
   p3.mailboxPassword = { matchesKnown: () => { throw new Error('x'); }, verifyRemote: async () => { throw new Error('y'); } };

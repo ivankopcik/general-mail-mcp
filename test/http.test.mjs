@@ -42,7 +42,7 @@ await section('[2] prvé prihlásenie heslom k schránke (overí sa na IMAP a ul
 });
 if (!AT) AT = (await fullLogin(LOGIN_PASSWORD, { ip: '10.0.0.8' })).tokens?.access_token; // aby bežali ďalšie sekcie
 
-await section('[3] blokovanie chybných pokusov: podľa IP, zapamätané zariadenie sa nezablokuje', async () => {
+await section('[3] blokovanie chybných pokusov podľa IP; heslo sa pýta vždy, aj zapamätanému zariadeniu', async () => {
   const clientId = await register();
   const statuses = [];
   for (let i = 0; i < 6; i++) {
@@ -54,7 +54,7 @@ await section('[3] blokovanie chybných pokusov: podľa IP, zapamätané zariade
   check('iná IP nie je zablokovaná (401, nie 429)', (await countedLogin(reqId, 'zle', { ip: '10.0.0.77' })).status === 401);
   const a = await authorize(clientId, pkce(), ownerCookie);
   check('aj zapamätané zariadenie musí zadať heslo', /type="password"/.test(a.html) && !/už overené/.test(a.html));
-  const noPw = await countedLogin(a.reqId, '', { ip: '10.0.0.66', cookie: ownerCookie });
+  const noPw = await login(a.reqId, '', { ip: '10.0.0.66', cookie: ownerCookie }); // prázdne heslo sa nepočíta
   check('zapamätané zariadenie bez hesla neprejde (401)', noPw.status === 401, JSON.stringify(noPw));
   const a2 = await authorize(clientId, pkce(), ownerCookie);
   const l = await login(a2.reqId, GM.pass, { ip: '10.0.0.66', cookie: ownerCookie });
@@ -156,10 +156,10 @@ await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke
   check('access token po revoke-all neplatí (401)', (await tool(s.tokens.access_token, 'list_accounts')).httpStatus === 401);
   const rt = await token({ grant_type: 'refresh_token', refresh_token: s.tokens.refresh_token, client_id: s.clientId });
   check('refresh token po revoke-all neplatí', rt.status === 400, JSON.stringify(rt));
+  // zrušená cookie už nevynímá z blokovania: z IP zablokovanej v [3] ani so správnym heslom
   const a = await authorize(await register(), pkce(), ownerCookie);
-  check('stránka znova pýta heslo', /type="password"/.test(a.html));
-  const l = await countedLogin(a.reqId, '', { ip: '10.0.2.2', cookie: ownerCookie });
-  check('stará cookie zapamätaného zariadenia bez hesla neprejde (401)', l.status === 401, JSON.stringify(l));
+  const l = await login(a.reqId, GM.pass, { ip: '10.0.0.66', cookie: ownerCookie });
+  check('zrušená cookie zapamätaného zariadenia už neplatí (zo zablokovanej IP 429)', l.status === 429, JSON.stringify(l));
 });
 
 await section('[10] globálny limit 10 chybných pokusov; zapamätané zariadenie má vlastný limit', async () => {

@@ -20,6 +20,7 @@ const OWNER_COOKIE = 'fbc_owner';
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILURES_PER_SOURCE = 5; // jedna IP adresa alebo jedno zapamätané zariadenie
 const MAX_FAILURES_GLOBAL = 10;    // spolu, proti hádaniu z mnohých adries
+const MAX_OWNER_SESSIONS = 50;     // najviac zapamätaných zariadení naraz
 // Neznáme heslo overujeme aj na IMAP serveri schránky. Neúspešné pokusy tam obmedzíme, aby poskytovateľ
 // (fail2ban) nezablokoval IP adresu servera alebo samotnú schránku.
 const IMAP_CHECK_WINDOW_MS = 60 * 60 * 1000;
@@ -79,7 +80,7 @@ export class OwnerOAuthProvider {
     this.pending = new Map();  // reqId -> {clientId, params, expires}
     this.failures = [];             // časy neúspešných prihlásení (všetky adresy spolu)
     this.failuresByKey = new Map(); // 'ip:…' alebo 'owner:…' -> časy neúspešných prihlásení
-    this.imapCheckFailures = [];    // časy neúspešných overení hesla na IMAP serveri
+    this.imapCheckFailures = new Map(); // 'global' alebo 'owner:…' -> časy neúspešných overení hesla na IMAP
     // nastaví server.js: { matchesKnown(pw) – lokálne porovnanie s uloženým heslom, verifyRemote(pw) – overenie na IMAP }
     this.mailboxPassword = null;
     const store = this.store;
@@ -126,23 +127,33 @@ export class OwnerOAuthProvider {
     this.store.reload();
     const tok = rand(32);
     const days = 365;
-    this.store.data.owner = this.store.data.owner || {};
-    this.store.data.owner[sha(tok)] = { expiresAt: now() + days * 86400 };
+    const owner = this.store.data.owner = this.store.data.owner || {};
+    owner[sha(tok)] = { expiresAt: now() + days * 86400 };
+    // strop počtu zapamätaných zariadení (napr. prehliadače, ktoré cookies neuchovávajú): najstaršie preč
+    const keys = Object.keys(owner).sort((a, b) => owner[a].expiresAt - owner[b].expiresAt);
+    for (const k of keys.slice(0, Math.max(0, keys.length - MAX_OWNER_SESSIONS))) delete owner[k];
     this.store.save();
     res.append('Set-Cookie', `${OWNER_COOKIE}=${tok}; Max-Age=${days * 86400}; Path=/; HttpOnly; Secure; SameSite=Lax`);
   }
 
-  // Hash cookie zapamätaného zariadenia, ak je platná, inak null.
+  // Hash platnej cookie zapamätaného zariadenia, inak null. Prejde všetky cookies s týmto menom
+  // (prehliadač môže poslať aj cudziu s rovnakým menom, napr. z inej subdomény).
   ownerKey(req) {
-    const m = String(req?.headers?.cookie || '').match(new RegExp('(?:^|;\\s*)' + OWNER_COOKIE + '=([A-Za-z0-9_-]+)'));
-    if (!m) return null;
+    const re = new RegExp('(?:^|;\\s*)' + OWNER_COOKIE + '=([A-Za-z0-9_-]+)', 'g');
+    const values = [...String(req?.headers?.cookie || '').matchAll(re)].map(m => m[1]);
+    if (!values.length) return null;
     this.store.reload();
-    const h = sha(m[1]);
-    const o = this.store.data.owner?.[h];
-    return o && o.expiresAt > now() ? h : null;
+    for (const v of values) {
+      const h = sha(v);
+      const o = this.store.data.owner?.[h];
+      if (o && o.expiresAt > now()) return h;
+    }
+    return null;
   }
 
-  async checkPassword(password) {
+  // imapBudget: z ktorého limitu sa čerpá overenie neznámeho hesla na IMAP. Cudzie pokusy čerpajú
+  // spoločný 'global'; zapamätané zariadenie má vlastný, takže mu ho cudzie pokusy nevyčerpajú.
+  async checkPassword(password, { imapBudget = 'global' } = {}) {
     if (typeof password !== 'string' || !password) return false;
     if (safeEqual(password, config.loginPassword)) return true;
     const mp = this.mailboxPassword;
@@ -152,15 +163,16 @@ export class OwnerOAuthProvider {
     // Overenie na IMAP serveri len v obmedzenom počte. Pokus rezervujeme ešte pred await,
     // aby súbežné požiadavky nepreskočili limit; pri úspechu rezerváciu vrátime.
     const since = Date.now() - IMAP_CHECK_WINDOW_MS;
-    this.imapCheckFailures = this.imapCheckFailures.filter(t => t > since);
-    if (this.imapCheckFailures.length >= MAX_IMAP_CHECK_FAILURES) return false;
+    const used = (this.imapCheckFailures.get(imapBudget) || []).filter(t => t > since);
+    if (used.length >= MAX_IMAP_CHECK_FAILURES) { this.imapCheckFailures.set(imapBudget, used); return false; }
     const slot = Date.now();
-    this.imapCheckFailures.push(slot);
+    used.push(slot);
+    this.imapCheckFailures.set(imapBudget, used);
     let ok = false;
     try { ok = await mp.verifyRemote(password); } catch { ok = false; }
     if (ok) {
-      const i = this.imapCheckFailures.indexOf(slot);
-      if (i >= 0) this.imapCheckFailures.splice(i, 1);
+      const i = used.indexOf(slot);
+      if (i >= 0) used.splice(i, 1);
     }
     return ok;
   }
@@ -175,9 +187,11 @@ export class OwnerOAuthProvider {
     return mine.length >= MAX_FAILURES_PER_SOURCE || (includeGlobal && this.failures.length >= MAX_FAILURES_GLOBAL);
   }
 
-  recordFailure(key) {
+  // global: započítať aj do spoločného počítadla (preklepy vlastníka na zapamätanom zariadení nie,
+  // inak by vlastník sám pomáhal zablokovať pripojenie svojich ďalších zariadení)
+  recordFailure(key, { global = true } = {}) {
     const t = Date.now();
-    this.failures.push(t);
+    if (global) this.failures.push(t);
     this.failuresByKey.set(key, [...(this.failuresByKey.get(key) || []), t]);
   }
 
@@ -210,14 +224,23 @@ export class OwnerOAuthProvider {
       return;
     }
 
-    const ok = await this.checkPassword(password);
-    if (!ok) {
-      this.recordFailure(key);
-      await new Promise(r => setTimeout(r, 800));
-      res.status(401).type('html').send(loginPage({ reqId, clientName: this.store.data.clients[pending.clientId]?.client_name || 'Claude', error: 'Nesprávne heslo.' }));
+    const clientName = this.store.data.clients[pending.clientId]?.client_name || 'Claude';
+    // prázdne heslo nie je pokus o uhádnutie, nepočíta sa
+    if (typeof password !== 'string' || !password) {
+      res.status(401).type('html').send(loginPage({ reqId, clientName, error: 'Zadaj heslo.' }));
       return;
     }
-    if (!ownerKey) this.createOwnerSession(res);
+
+    const ok = await this.checkPassword(password, { imapBudget: ownerKey ? 'owner:' + ownerKey : 'global' });
+    if (!ok) {
+      this.recordFailure(key, { global: !ownerKey });
+      await new Promise(r => setTimeout(r, 800));
+      res.status(401).type('html').send(loginPage({ reqId, clientName, error: 'Nesprávne heslo.' }));
+      return;
+    }
+    // Znova až po overení: prihlásenie novým heslom k schránke medzitým odhlási všetky zariadenia
+    // (aj toto), vtedy treba vydať novú cookie.
+    if (!this.ownerKey(req)) this.createOwnerSession(res);
 
     this.pending.delete(reqId);
     const code = rand(32);
@@ -308,7 +331,7 @@ export class OwnerOAuthProvider {
   }
 
   // Odhlási všetky zariadenia (spúšťa sa z príkazového riadku: node src/server.js --revoke-all).
-  // Zruší aj zapamätané zariadenia, inak by sa z nich dalo znova pripojiť bez hesla, a zneplatní
+  // Zruší aj zapamätané zariadenia (inak by ostali vyňaté z globálneho limitu pokusov) a zneplatní
   // už vydané autorizačné kódy (zvýšením počítadla), aby sa nedali vymeniť za nové tokeny.
   revokeAll() {
     this.store.reload();
@@ -326,6 +349,8 @@ export class OwnerOAuthProvider {
     for (const [k, v] of this.pending) if (v.expires < t) this.pending.delete(k);
     const since = t - FAIL_WINDOW_MS;
     for (const [key, list] of this.failuresByKey) if (!list.some(x => x > since)) this.failuresByKey.delete(key);
+    const imapSince = t - IMAP_CHECK_WINDOW_MS;
+    for (const [key, list] of this.imapCheckFailures) if (!list.some(x => x > imapSince)) this.imapCheckFailures.delete(key);
   }
 }
 
@@ -355,9 +380,9 @@ function loginPage({ reqId, clientName, error }) {
 <p>Povoľ len vtedy, ak si pripojenie práve spustil ty sám.</p>
 <input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
 <label for="pw">Heslo k schránke ${escapeHtml(loginAccount.email)}</label>
-<input id="pw" type="password" name="password" autocomplete="current-password" autofocus>
+<input id="pw" type="password" name="password" autocomplete="current-password" required autofocus>
 ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
-<div class="row" style="flex-direction:row-reverse"><button class="primary" type="submit" name="action" value="allow">Povoliť</button><button type="submit" name="action" value="deny">Zamietnuť</button></div>
+<div class="row" style="flex-direction:row-reverse"><button class="primary" type="submit" name="action" value="allow">Povoliť</button><button type="submit" name="action" value="deny" formnovalidate>Zamietnuť</button></div>
 </form></body></html>`;
 }
 
