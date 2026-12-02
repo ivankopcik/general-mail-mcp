@@ -47,5 +47,6 @@ Testy (`test/`): `npm test` spustí GreenMail v Dockeri (127.0.0.1:3143 IMAP, :3
 
 ## Stav (december 2026)
 
-- Server beží. Ivan ešte musí zadať heslo ku schránke na `/setup` a pridať konektor v Claude; potom treba otestovať čítanie, archiváciu a koncepty na ostrej schránke.
+- 2. 12. 2026 prepnuté na nasadenie cez git; beží `main` s opravami z code review. Záloha pôvodného nasadenia (bundle): `/docker/fbc-mail-mcp/docker-compose.yml.bak-bundle-20261202102615` a `/home/node/app.old-20261202102620` vo volume, po overení sa dajú zmazať.
+- Ivan ešte musí zadať heslo ku schránke na `/setup` a pridať konektor v Claude; potom treba otestovať čítanie, archiváciu a koncepty na ostrej schránke a overiť, že Websupport po prihlásení ohlasuje UIDPLUS a MOVE (pred prihlásením ich neohlasuje; bez UIDPLUS `send_draft` koncept nezmaže, bez MOVE aj UIDPLUS `move_emails` odmietne presun).
 - Následne prepnúť inbox dashboard (Claude artefakt) a hodinovú naplánovanú úlohu z Mac konektora `email-fbc` na tento konektor.
