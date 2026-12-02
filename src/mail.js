@@ -36,6 +36,11 @@ export function mailUrl(messageId) {
   return 'message://%3C' + enc + '%3E';
 }
 
+// Voľby šifrovania. Pri spojení bez TLS od začiatku (IMAP 143, SMTP 587) je STARTTLS povinné (requireTls),
+// inak by útočník na ceste mohol STARTTLS z ponuky servera odstrániť a heslo by išlo nešifrovane.
+const imapTls = imap => ({ secure: imap.secure, ...(!imap.secure && imap.requireTls ? { doSTARTTLS: true } : {}) });
+const smtpTls = smtp => ({ secure: smtp.secure, requireTLS: !smtp.secure && smtp.requireTls });
+
 const addr = a => (a ? { name: a.name || '', email: (a.address || '').toLowerCase() } : null);
 const addrList = list => (list || []).map(addr).filter(a => a && a.email);
 // Meno so špeciálnymi znakmi (úvodzovky, zátvorky, <>, ;, @ …) musí byť v úvodzovkách,
@@ -182,7 +187,7 @@ export class Account {
       this._transport = nodemailer.createTransport({
         host: this.acc.smtp.host,
         port: this.acc.smtp.port,
-        secure: this.acc.smtp.secure,
+        ...smtpTls(this.acc.smtp),
         auth: { user: this.acc.smtp.user, pass },
         tls: { rejectUnauthorized: this.acc.smtp.rejectUnauthorized },
         connectionTimeout: 20000,
@@ -198,7 +203,7 @@ export class Account {
   async testCredentials(imapPassword, smtpPassword) {
     const { imap } = this.acc;
     const c = new ImapFlow({
-      host: imap.host, port: imap.port, secure: imap.secure,
+      host: imap.host, port: imap.port, ...imapTls(imap),
       auth: { user: imap.user, pass: imapPassword },
       tls: { rejectUnauthorized: imap.rejectUnauthorized },
       logger: false, disableAutoIdle: true, connectionTimeout: 20000, greetingTimeout: 15000,
@@ -209,7 +214,7 @@ export class Account {
     catch (err) { out.imap = 'error'; out.imap_error = err.authenticationFailed ? 'nesprávne meno alebo heslo' : err.message; }
     if (this.acc.smtp && out.imap === 'ok') {
       const t = nodemailer.createTransport({
-        host: this.acc.smtp.host, port: this.acc.smtp.port, secure: this.acc.smtp.secure,
+        host: this.acc.smtp.host, port: this.acc.smtp.port, ...smtpTls(this.acc.smtp),
         auth: { user: this.acc.smtp.user, pass: smtpPassword || imapPassword },
         tls: { rejectUnauthorized: this.acc.smtp.rejectUnauthorized }, connectionTimeout: 20000,
       });
@@ -243,7 +248,7 @@ export class Account {
         const c = new ImapFlow({
           host: imap.host,
           port: imap.port,
-          secure: imap.secure,
+          ...imapTls(imap),
           auth: { user: imap.user, pass: this.imapPass() },
           tls: { rejectUnauthorized: imap.rejectUnauthorized },
           logger: false,

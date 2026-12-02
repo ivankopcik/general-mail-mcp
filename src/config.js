@@ -77,6 +77,8 @@ function normalizeAccount(raw, index) {
       user: String(raw.smtp.user || imapUser),
       pass: secret(raw.smtp, 'password', where + '.smtp'), // prázdne = rovnaké ako IMAP
       rejectUnauthorized: asBool(raw.smtp.tls_verify, true),
+      // bez šifrovania od začiatku (napr. port 587) je STARTTLS povinné, inak by heslo mohlo ísť nešifrovane
+      requireTls: asBool(raw.smtp.require_tls, true),
     };
   }
 
@@ -92,6 +94,7 @@ function normalizeAccount(raw, index) {
       user: imapUser,
       pass: imapPass,
       rejectUnauthorized: asBool(imap.tls_verify, true),
+      requireTls: asBool(imap.require_tls, true), // ako pri SMTP: pri porte 143 je STARTTLS povinné
     },
     smtp,
     canSend: !!smtp && asBool(raw.send_enabled, true),

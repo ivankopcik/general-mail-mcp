@@ -27,8 +27,9 @@ export function serverEnv({ port, dataDir, extra = {} }) {
     DATA_DIR: dataDir,
     ACCOUNTS_JSON: JSON.stringify([{
       id: 'ivan', email: GM.user, name: 'Ivan Test',
-      imap: { host: GM.host, port: GM.imapPort, secure: false },
-      smtp: { host: GM.host, port: GM.smtpPort, secure: false },
+      // GreenMail neponúka STARTTLS, preto v testoch výslovne require_tls: false
+      imap: { host: GM.host, port: GM.imapPort, secure: false, require_tls: false },
+      smtp: { host: GM.host, port: GM.smtpPort, secure: false, require_tls: false },
       mailboxes: { archive: 'Archive', trash: 'Trash', drafts: 'Drafts', sent: 'Sent' },
     }]),
     ...extra,

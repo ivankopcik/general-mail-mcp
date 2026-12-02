@@ -4,7 +4,7 @@
 import { GM, check, section, finish } from './lib.mjs';
 
 const { config } = await import('../src/config.js');
-const { Accounts } = await import('../src/mail.js');
+const { Accounts, Account } = await import('../src/mail.js');
 const { OwnerOAuthProvider } = await import('../src/oauth.js');
 const { setPasswords } = await import('../src/secrets.js');
 
@@ -80,6 +80,27 @@ await section('[U5] server bez MOVE a UIDPLUS: presun sa odmietne, nič sa nezma
   check('presun odmietnutý (unsupported)', err?.code === 'unsupported', err?.message);
   const r = await acc.moveEmails({ ids: [m.uid], destination: 'Trash' });
   check('so schopnosťou MOVE presun funguje', r.succeeded === 1, JSON.stringify(r));
+});
+
+await section('[U5b] server bez MOVE, ale s UIDPLUS (napr. Courier): presun cez kópiu, iné maily ostanú', async () => {
+  const m = await acc.withClient(c => c.append('INBOX', 'From: a@test.local\r\nSubject: presun bez MOVE\r\n\r\nx', []));
+  const other = await acc.withClient(c => c.append('INBOX', 'From: a@test.local\r\nSubject: iny deleted\r\n\r\nx', ['\\Deleted']));
+  const r = await withoutCapabilities(['MOVE'], () => acc.moveEmails({ ids: [m.uid], destination: 'Trash' }));
+  check('presun prebehol', r.succeeded === 1 && r.still_in_source.length === 0, JSON.stringify(r));
+  const left = await acc.withMailbox('INBOX', {}, async c => (await c.search({ uid: String(other.uid) }, { uid: true })) || []);
+  check('iný mail označený \\Deleted v zdroji ostal (UID EXPUNGE)', left.length === 1);
+});
+
+await section('[U8] povinné STARTTLS: bez šifrovania sa heslo nepošle', async () => {
+  // GreenMail neponúka STARTTLS -> s require_tls sa spojenie musí odmietnuť (inak by heslo išlo nešifrovane)
+  const strict = new Account({ ...acc.acc, imap: { ...acc.acc.imap, requireTls: true }, smtp: { ...acc.acc.smtp, requireTls: true } });
+  const e1 = await strict.getClient().catch(e => e);
+  check('IMAP bez STARTTLS sa odmietne', e1 instanceof Error && !strict.client, e1?.message);
+  const t = await strict.testCredentials(GM.pass);
+  check('overenie hesla (/setup) bez STARTTLS zlyhá', t.imap === 'error', JSON.stringify(t));
+  const e2 = await strict.deliver({ to: ['x@test.local'], subject: 's', text: 'x' }).catch(e => e);
+  check('SMTP bez STARTTLS sa odmietne (nič sa neodošle)', e2?.code === 'send_failed', e2?.message);
+  await strict.close();
 });
 
 await section('[U6] OAuth: overenie hesla na IMAP je obmedzené, známe heslo sa overí lokálne', async () => {
