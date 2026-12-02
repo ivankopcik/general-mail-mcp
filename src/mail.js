@@ -70,13 +70,11 @@ function parseUidList(ids) {
   return [...new Set(out)];
 }
 
-// Pozná server danú schopnosť? IMAP4rev2 (RFC 9051) má MOVE aj UIDPLUS v základe.
+// Ohlásil server danú schopnosť výslovne? Zámerne bez odvodzovania z IMAP4rev2: imapflow sa podľa
+// rovnakej schopnosti rozhoduje medzi UID EXPUNGE a obyčajným EXPUNGE, a výslovne ohlásenú schopnosť
+// uzná každá jeho verzia. Prísnejšia kontrola nikdy nepustí obyčajný EXPUNGE, ktorý by zmazal aj iné maily.
 function hasCapability(c, cap) {
-  const caps = c?.capabilities;
-  if (!caps) return false;
-  if (caps.has(cap)) return true;
-  const rev2 = c.enabled?.has?.('IMAP4REV2') || (caps.has('IMAP4rev2') && !caps.has('IMAP4rev1'));
-  return !!rev2 && ['MOVE', 'UIDPLUS'].includes(cap);
+  return !!c?.capabilities?.has(cap);
 }
 
 function toDate(s, field) {

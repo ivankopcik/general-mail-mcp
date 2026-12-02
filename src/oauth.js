@@ -14,10 +14,12 @@ const PENDING_TTL_MS = 15 * 60 * 1000;
 const SCOPES = ['mail'];
 const OWNER_COOKIE = 'fbc_owner';
 
-// Ochrana proti hádaniu hesla. Okno 15 minút.
+// Ochrana proti hádaniu hesla. Okno 15 minút. IP berie Express z X-Forwarded-For podľa TRUST_PROXY_HOPS
+// (za Traefikom 1 = adresa, ktorú doplnil Traefik, klient ju nepodvrhne). Globálny limit platí bez ohľadu na IP;
+// vlastníka nezablokuje, lebo zapamätané zariadenie sa neblokuje a nové zariadenie sa dá overiť aj cez /setup.
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILURES_PER_IP = 5;   // jedna IP adresa
-const MAX_FAILURES_GLOBAL = 50;  // spolu, proti hádaniu z mnohých adries
+const MAX_FAILURES_GLOBAL = 10;  // spolu, proti hádaniu z mnohých adries
 // Neznáme heslo overujeme aj na IMAP serveri schránky. Neúspešné pokusy tam obmedzíme, aby poskytovateľ
 // (fail2ban) nezablokoval IP adresu servera alebo samotnú schránku.
 const IMAP_CHECK_WINDOW_MS = 60 * 60 * 1000;
