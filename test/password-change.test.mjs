@@ -5,7 +5,7 @@
 import { GM, LOGIN_PASSWORD, OLD_MAILBOX_PASSWORD, check, section, finish, client } from './lib.mjs';
 
 const { BASE, MODE } = process.env;
-const { register, pkce, authorize, token, codeFor, exchange, fullLogin, tool, setup } = client(BASE);
+const { register, pkce, authorize, login, token, codeFor, exchange, fullLogin, tool, setup } = client(BASE);
 
 await section(`[P1] zmena hesla cez ${MODE === 'setup' ? '/setup' : 'prihlásenie novým heslom'} odhlási všetky zariadenia`, async () => {
   const before = await fullLogin(LOGIN_PASSWORD, { ip: '10.1.0.1' });
@@ -22,7 +22,8 @@ await section(`[P1] zmena hesla cez ${MODE === 'setup' ? '/setup' : 'prihláseni
     check('/setup oznámi odhlásenie zariadení', /odhlásil všetky zariadenia/.test(r.html));
     check('/setup zapamätá tento prehliadač (nová cookie)', /^fbc_owner=/.test(r.cookie || ''));
     const a = await authorize(await register(), pkce(), r.cookie);
-    check('  nová cookie z /setup platí', /už overené/.test(a.html));
+    const l = await login(a.reqId, GM.pass, { ip: '10.1.0.7', cookie: r.cookie });
+    check('  s novou cookie a novým heslom sa dá prihlásiť', l.status === 302 && !!l.code, JSON.stringify(l));
   } else {
     const n = await fullLogin(GM.pass, { ip: '10.1.0.3' });
     check('prihlásenie novým heslom dá token', !!n.tokens?.access_token, JSON.stringify(n.login));
@@ -36,7 +37,8 @@ await section(`[P1] zmena hesla cez ${MODE === 'setup' ? '/setup' : 'prihláseni
   const rt = await token({ grant_type: 'refresh_token', refresh_token: before.tokens.refresh_token, client_id: before.clientId });
   check('starý refresh token neplatí', rt.status === 400, JSON.stringify(rt));
   const a = await authorize(await register(), pkce(), oldPw.login.cookie);
-  check('cookie zariadenia, ktoré sa prihlásilo starým heslom, neplatí', /type="password"/.test(a.html));
+  const l = await login(a.reqId, OLD_MAILBOX_PASSWORD, { ip: '10.1.0.8', cookie: oldPw.login.cookie });
+  check('ani so starou cookie zariadenia staré heslo neprejde (401)', l.status === 401, JSON.stringify(l));
   const again = await fullLogin(OLD_MAILBOX_PASSWORD, { ip: '10.1.0.4' });
   check('staré heslo už neprejde (401)', !again.tokens && again.login.status === 401, JSON.stringify(again.login));
 });

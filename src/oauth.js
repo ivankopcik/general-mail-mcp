@@ -16,10 +16,10 @@ const OWNER_COOKIE = 'fbc_owner';
 
 // Ochrana proti hádaniu hesla. Okno 15 minút. IP berie Express z X-Forwarded-For podľa TRUST_PROXY_HOPS
 // (za Traefikom 1 = adresa, ktorú doplnil Traefik, klient ju nepodvrhne). Globálny limit platí bez ohľadu na IP;
-// vlastníka nezablokuje, lebo zapamätané zariadenie sa neblokuje a nové zariadenie sa dá overiť aj cez /setup.
+// vlastníka nezablokuje: zapamätané zariadenie (po /setup alebo úspešnom prihlásení) má len vlastné počítadlo.
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
-const MAX_FAILURES_PER_IP = 5;   // jedna IP adresa
-const MAX_FAILURES_GLOBAL = 10;  // spolu, proti hádaniu z mnohých adries
+const MAX_FAILURES_PER_SOURCE = 5; // jedna IP adresa alebo jedno zapamätané zariadenie
+const MAX_FAILURES_GLOBAL = 10;    // spolu, proti hádaniu z mnohých adries
 // Neznáme heslo overujeme aj na IMAP serveri schránky. Neúspešné pokusy tam obmedzíme, aby poskytovateľ
 // (fail2ban) nezablokoval IP adresu servera alebo samotnú schránku.
 const IMAP_CHECK_WINDOW_MS = 60 * 60 * 1000;
@@ -78,7 +78,7 @@ export class OwnerOAuthProvider {
     this.codes = new Map();    // code -> {...}
     this.pending = new Map();  // reqId -> {clientId, params, expires}
     this.failures = [];             // časy neúspešných prihlásení (všetky adresy spolu)
-    this.failuresByIp = new Map();  // ip -> časy neúspešných prihlásení
+    this.failuresByKey = new Map(); // 'ip:…' alebo 'owner:…' -> časy neúspešných prihlásení
     this.imapCheckFailures = [];    // časy neúspešných overení hesla na IMAP serveri
     // nastaví server.js: { matchesKnown(pw) – lokálne porovnanie s uloženým heslom, verifyRemote(pw) – overenie na IMAP }
     this.mailboxPassword = null;
@@ -117,10 +117,11 @@ export class OwnerOAuthProvider {
     this.gc();
     const reqId = rand(24);
     this.pending.set(reqId, { clientId: client.client_id, params, expires: Date.now() + PENDING_TTL_MS });
-    res.status(200).type('html').send(loginPage({ reqId, clientName: client.client_name || 'Claude', owner: this.isOwner(res.req) }));
+    res.status(200).type('html').send(loginPage({ reqId, clientName: client.client_name || 'Claude' }));
   }
 
-  // ----- „zapamätané zariadenie“ vlastníka (cookie po overení hesla k schránke) -----
+  // ----- „zapamätané zariadenie“ vlastníka (cookie po /setup alebo úspešnom prihlásení) -----
+  // Heslo nenahrádza: slúži len na to, aby cudzie chybné pokusy nezablokovali prihlásenie vlastníka.
   createOwnerSession(res) {
     this.store.reload();
     const tok = rand(32);
@@ -131,12 +132,14 @@ export class OwnerOAuthProvider {
     res.append('Set-Cookie', `${OWNER_COOKIE}=${tok}; Max-Age=${days * 86400}; Path=/; HttpOnly; Secure; SameSite=Lax`);
   }
 
-  isOwner(req) {
+  // Hash cookie zapamätaného zariadenia, ak je platná, inak null.
+  ownerKey(req) {
     const m = String(req?.headers?.cookie || '').match(new RegExp('(?:^|;\\s*)' + OWNER_COOKIE + '=([A-Za-z0-9_-]+)'));
-    if (!m) return false;
+    if (!m) return null;
     this.store.reload();
-    const o = this.store.data.owner?.[sha(m[1])];
-    return !!(o && o.expiresAt > now());
+    const h = sha(m[1]);
+    const o = this.store.data.owner?.[h];
+    return o && o.expiresAt > now() ? h : null;
   }
 
   async checkPassword(password) {
@@ -162,19 +165,20 @@ export class OwnerOAuthProvider {
     return ok;
   }
 
-  // Zablokované je prihlásenie heslom, ak z tejto IP (alebo celkovo) prišlo priveľa chybných pokusov.
-  loginBlocked(ip) {
+  // Zablokované je prihlásenie, ak z tohto zdroja (IP adresa alebo zapamätané zariadenie) prišlo priveľa
+  // chybných pokusov, prípadne (ak includeGlobal) priveľa chybných pokusov celkovo.
+  loginBlocked(key, { includeGlobal = true } = {}) {
     const since = Date.now() - FAIL_WINDOW_MS;
     this.failures = this.failures.filter(t => t > since);
-    const mine = (this.failuresByIp.get(ip) || []).filter(t => t > since);
-    if (mine.length) this.failuresByIp.set(ip, mine); else this.failuresByIp.delete(ip);
-    return mine.length >= MAX_FAILURES_PER_IP || this.failures.length >= MAX_FAILURES_GLOBAL;
+    const mine = (this.failuresByKey.get(key) || []).filter(t => t > since);
+    if (mine.length) this.failuresByKey.set(key, mine); else this.failuresByKey.delete(key);
+    return mine.length >= MAX_FAILURES_PER_SOURCE || (includeGlobal && this.failures.length >= MAX_FAILURES_GLOBAL);
   }
 
-  recordFailure(ip) {
+  recordFailure(key) {
     const t = Date.now();
     this.failures.push(t);
-    this.failuresByIp.set(ip, [...(this.failuresByIp.get(ip) || []), t]);
+    this.failuresByKey.set(key, [...(this.failuresByKey.get(key) || []), t]);
   }
 
   // Krok 2: POST /oauth/login z formulára
@@ -197,35 +201,31 @@ export class OwnerOAuthProvider {
       return;
     }
 
-    // Zapamätané zariadenie vlastníka heslo nezadáva, preto sa naň blokovanie nevzťahuje
-    // (inak by ktokoľvek mohol chybnými pokusmi zablokovať vlastníka).
-    const owner = this.isOwner(req);
-    const ownerGeneration = this.generation(); // z toho istého načítania stavu ako overenie cookie
-    const ip = req.ip || req.socket?.remoteAddress || '?';
-    if (!owner && this.loginBlocked(ip)) {
+    // Heslo sa pýta vždy. Zapamätané zariadenie má len vlastné počítadlo chybných pokusov (bez globálneho),
+    // takže ho cudzie pokusy z iných adries nezablokujú; samo je však obmedzené rovnako ako jedna IP.
+    const ownerKey = this.ownerKey(req);
+    const key = ownerKey ? 'owner:' + ownerKey : 'ip:' + (req.ip || req.socket?.remoteAddress || '?');
+    if (this.loginBlocked(key, { includeGlobal: !ownerKey })) {
       res.status(429).type('html').send(messagePage('Príliš veľa pokusov', 'Prihlásenie je dočasne zablokované. Skús to o 15 minút.'));
       return;
     }
 
-    const ok = owner || await this.checkPassword(password);
+    const ok = await this.checkPassword(password);
     if (!ok) {
-      this.recordFailure(ip);
+      this.recordFailure(key);
       await new Promise(r => setTimeout(r, 800));
       res.status(401).type('html').send(loginPage({ reqId, clientName: this.store.data.clients[pending.clientId]?.client_name || 'Claude', error: 'Nesprávne heslo.' }));
       return;
     }
-    if (!owner) this.createOwnerSession(res);
+    if (!ownerKey) this.createOwnerSession(res);
 
     this.pending.delete(reqId);
     const code = rand(32);
     // Počítadlo odhlásení, ku ktorému kód patrí (kód vydaný pred odhlásením všetkých zariadení sa už nedá vymeniť).
-    // Zapamätané zariadenie: hodnota z chvíle overenia cookie, takže odhlásenie hneď potom kód zneplatní.
-    // Heslo: hodnota až po overení, lebo prihlásenie novým heslom samo odhlási všetky zariadenia a jeho kód
-    // musí platiť; jediné skutočné čakanie (overenie na IMAP) prejde len s práve platným heslom k schránke.
+    // Číta sa až po overení hesla: prihlásenie novým heslom samo odhlási všetky zariadenia a jeho kód musí platiť.
     this.store.reload();
-    const generation = owner ? ownerGeneration : this.generation();
     this.codes.set(code, {
-      generation,
+      generation: this.generation(),
       clientId: pending.clientId,
       challenge: params.codeChallenge,
       redirectUri: params.redirectUri,
@@ -325,7 +325,7 @@ export class OwnerOAuthProvider {
     for (const [k, v] of this.codes) if (v.expires < t) this.codes.delete(k);
     for (const [k, v] of this.pending) if (v.expires < t) this.pending.delete(k);
     const since = t - FAIL_WINDOW_MS;
-    for (const [ip, list] of this.failuresByIp) if (!list.some(x => x > since)) this.failuresByIp.delete(ip);
+    for (const [key, list] of this.failuresByKey) if (!list.some(x => x > since)) this.failuresByKey.delete(key);
   }
 }
 
@@ -344,15 +344,18 @@ button{flex:1;padding:12px;border-radius:9px;border:1px solid var(--line);backgr
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .err{color:var(--err);font-size:14px;margin:10px 0 0}`;
 
-function loginPage({ reqId, clientName, error, owner = false }) {
+function loginPage({ reqId, clientName, error }) {
+  // heslo k schránke sa overuje pri predvolenom účte (server.js: accounts.get())
+  const loginAccount = config.accounts.find(a => a.id === config.defaultAccount) || config.accounts[0];
   return `<!doctype html><html lang="sk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(config.serverName)} – prihlásenie</title><style>${css}</style></head><body>
 <form class="card" method="post" action="/oauth/login">
 <h1>${escapeHtml(config.serverName)}</h1>
 <p>${escapeHtml(clientName)} žiada prístup k schránkam <strong>${escapeHtml(config.accounts.map(a => a.email).join(', '))}</strong>. Bude môcť čítať maily, presúvať ich do archívu alebo koša, ukladať koncepty a odosielať maily.</p>
+<p>Povoľ len vtedy, ak si pripojenie práve spustil ty sám.</p>
 <input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
-${owner ? '<p>Toto zariadenie je už overené, stačí potvrdiť.</p>' : `<label for="pw">Heslo k schránke ${escapeHtml(config.accounts[0].email)}</label>
-<input id="pw" type="password" name="password" autocomplete="current-password" autofocus>`}
+<label for="pw">Heslo k schránke ${escapeHtml(loginAccount.email)}</label>
+<input id="pw" type="password" name="password" autocomplete="current-password" autofocus>
 ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
 <div class="row" style="flex-direction:row-reverse"><button class="primary" type="submit" name="action" value="allow">Povoliť</button><button type="submit" name="action" value="deny">Zamietnuť</button></div>
 </form></body></html>`;

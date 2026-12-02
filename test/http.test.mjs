@@ -53,9 +53,12 @@ await section('[3] blokovanie chybných pokusov: podľa IP, zapamätané zariade
   const { reqId } = await authorize(clientId, pkce());
   check('iná IP nie je zablokovaná (401, nie 429)', (await countedLogin(reqId, 'zle', { ip: '10.0.0.77' })).status === 401);
   const a = await authorize(clientId, pkce(), ownerCookie);
-  check('stránka pre zapamätané zariadenie nepýta heslo', /už overené/.test(a.html));
-  const l = await login(a.reqId, '', { ip: '10.0.0.66', cookie: ownerCookie });
-  check('zapamätané zariadenie z blokovanej IP prejde (302 s kódom)', l.status === 302 && !!l.code, JSON.stringify(l));
+  check('aj zapamätané zariadenie musí zadať heslo', /type="password"/.test(a.html) && !/už overené/.test(a.html));
+  const noPw = await countedLogin(a.reqId, '', { ip: '10.0.0.66', cookie: ownerCookie });
+  check('zapamätané zariadenie bez hesla neprejde (401)', noPw.status === 401, JSON.stringify(noPw));
+  const a2 = await authorize(clientId, pkce(), ownerCookie);
+  const l = await login(a2.reqId, GM.pass, { ip: '10.0.0.66', cookie: ownerCookie });
+  check('zapamätané zariadenie s heslom prejde aj z blokovanej IP (302 s kódom)', l.status === 302 && !!l.code, JSON.stringify(l));
   const { reqId: r2 } = await authorize(clientId, pkce());
   const known = await login(r2, GM.pass, { ip: '10.0.0.78' });
   check('známe heslo k schránke prejde aj po vyčerpaní limitu IMAP (porovná sa lokálne)', known.status === 302 && !!known.code, JSON.stringify(known));
@@ -159,7 +162,12 @@ await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke
   check('stará cookie zapamätaného zariadenia bez hesla neprejde (401)', l.status === 401, JSON.stringify(l));
 });
 
-await section('[10] globálny limit 10 chybných pokusov platí aj pri striedaní IP', async () => {
+await section('[10] globálny limit 10 chybných pokusov; zapamätané zariadenie má vlastný limit', async () => {
+  // zapamätané zariadenie získa každé úspešné prihlásenie (ešte pred vyčerpaním globálneho limitu)
+  const fresh = await codeFor(LOGIN_PASSWORD, { ip: '10.0.8.1' });
+  check('úspešné prihlásenie nastaví cookie zapamätaného zariadenia', /^fbc_owner=/.test(fresh.login.cookie || ''));
+  const cookie = fresh.login.cookie;
+
   const clientId = await register();
   let blockedAt = null;
   for (let i = 1; i <= 12 && blockedAt === null; i++) {
@@ -168,6 +176,16 @@ await section('[10] globálny limit 10 chybných pokusov platí aj pri striedan�
     if (r.status === 429) blockedAt = failedLogins;
   }
   check('z novej IP príde 429 presne po 10 chybných pokusoch', blockedAt === 10, `blokované pri ${blockedAt}`);
+
+  const a = await authorize(clientId, pkce(), cookie);
+  const ok = await login(a.reqId, LOGIN_PASSWORD, { ip: '10.0.9.50', cookie });
+  check('zapamätané zariadenie so správnym heslom globálny limit neblokuje', ok.status === 302 && !!ok.code, JSON.stringify(ok));
+  const st = [];
+  for (let i = 0; i < 6; i++) {
+    const { reqId } = await authorize(clientId, pkce(), cookie);
+    st.push((await login(reqId, 'zle', { ip: '10.0.9.51', cookie })).status);
+  }
+  check('zapamätané zariadenie má vlastný limit: 5× 401, potom 429', st.join(',') === '401,401,401,401,401,429', st.join(','));
 });
 
 finish();

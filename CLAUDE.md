@@ -19,7 +19,7 @@ Testy (`test/`): `npm test` spustí GreenMail v Dockeri (127.0.0.1:3143 IMAP, :3
 ## Architektúra (`src/`)
 
 - `server.js` – Express 5. Endpointy: OAuth router zo SDK (`/.well-known/*`, `/authorize`, `/token`, `/register`), `POST /oauth/login`, `POST /mcp` (Streamable HTTP, za bearer auth, stateless), `GET|POST /setup` (zadanie hesla ku schránke, chránené `SETUP_TOKEN`), `GET /healthz`. Prihlásenie do OAuth ide aj heslom ku schránke: známe heslo sa porovná lokálne, neznáme sa overí na IMAP. Keď sa heslo k schránke zmení (cez `/setup` alebo prihlásením novým heslom), odhlásia sa všetky zariadenia.
-- `oauth.js` – OAuth 2.1 server pre jedného vlastníka (DCR, PKCE). Tokeny ukladá len ako SHA-256 hash do `DATA_DIR/oauth.json`. Blokovanie chybných prihlásení: 5 na IP a 10 spolu za 15 minút, zapamätané zariadenie (cookie `fbc_owner`) sa neblokuje; overenie neznámeho hesla na IMAP najviac 3 neúspešné za hodinu.
+- `oauth.js` – OAuth 2.1 server pre jedného vlastníka (DCR, PKCE). Tokeny ukladá len ako SHA-256 hash do `DATA_DIR/oauth.json`. Heslo sa pýta pri každom pripojení (aj zo zapamätaného zariadenia). Blokovanie chybných prihlásení: 5 na IP a 10 spolu za 15 minút; zapamätané zariadenie (cookie `fbc_owner` po `/setup` alebo úspešnom prihlásení) má len vlastný limit 5, globálny ho neblokuje. Overenie neznámeho hesla na IMAP najviac 3 neúspešné za hodinu.
 - `config.js` – načítanie env premenných a účtov (`ACCOUNTS_JSON` alebo `ACCOUNTS_FILE`, prípadne jeden účet cez `IMAP_HOST`/`IMAP_USER`/…). Validácia, pri chybe `process.exit(1)`.
 - `secrets.js` – heslá zadané cez `/setup`, uložené v `DATA_DIR/secrets.json` (práva 600).
 - `mail.js` – trieda `Accounts` / účet: ImapFlow, mailparser, nodemailer. Čítanie cez EXAMINE + BODY.PEEK.
