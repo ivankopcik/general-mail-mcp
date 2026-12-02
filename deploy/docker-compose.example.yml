@@ -1,0 +1,55 @@
+# Vzor produkčného nasadenia. Skutočný docker-compose.yml je len na serveri (obsahuje tajomstvá a infraštruktúru).
+# Kód sa neinštaluje do image: kontajner si pri každom štarte stiahne repozitár z gitu (deploy/start.sh).
+# Nová verzia = git push do main a reštart kontajnera (docker compose restart app).
+name: fbc-mail-mcp
+
+services:
+  app:
+    image: node:22            # Debian variant obsahuje git; kontajner beží bez roota
+    restart: unless-stopped
+    user: "1000:1000"
+    mem_limit: 384m
+    security_opt:
+      - no-new-privileges:true
+    working_dir: /home/node
+    environment:
+      NODE_ENV: production
+      GIT_REPO: https://github.com/ivankopcik/general-mail-mcp.git
+      GIT_BRANCH: main
+      # GIT_COMMIT: <sha>     # voliteľné: pripne konkrétny commit (návrat na staršiu verziu)
+      PORT: "3000"
+      PUBLIC_URL: https://mail-mcp.example.com
+      SERVER_NAME: FBC Mail
+      DATA_DIR: /home/node/data
+      TRUST_PROXY_HOPS: "1"
+      LOGIN_PASSWORD: "<doplň>"
+      SETUP_TOKEN: "<doplň>"
+      ACCOUNTS_JSON: '{"accounts":[{"id":"main","email":"ja@example.com","imap":{"host":"imap.example.com","port":993},"smtp":{"host":"smtp.example.com","port":465}}]}'
+    # Prvý štart: naklonuje repozitár do /home/node/app (pôvodný priečinok app bez gitu odloží ako app.old-*),
+    # potom vždy deploy/start.sh: git pull, npm ci pri zmene lockfile, node src/server.js.
+    # $$ = znak $ pre shell v kontajneri (docker compose by inak dosadzoval svoje premenné).
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        mkdir -p /home/node/data
+        cd /home/node
+        if [ ! -d app/.git ]; then
+          if [ -e app ]; then mv app "app.old-$$(date +%Y%m%d%H%M%S)"; fi
+          git clone --quiet --branch "$${GIT_BRANCH:-main}" "$$GIT_REPO" app
+        fi
+        exec sh app/deploy/start.sh
+    volumes:
+      - mail-home:/home/node   # kód v app/, dáta (heslá, tokeny) v data/
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 5s
+    # sieť a labels reverznej proxy (Traefik a pod.) doplň podľa svojej infraštruktúry
+
+volumes:
+  mail-home:
