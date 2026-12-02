@@ -104,15 +104,25 @@ export function client(base) {
     return { status: r.status, json: await r.json() };
   }
 
-  // celé prihlásenie: registrácia, /authorize, heslo, výmena kódu za tokeny
-  async function fullLogin(password, opts = {}) {
+  // prihlásenie až po autorizačný kód (bez výmeny za tokeny)
+  async function codeFor(password, opts = {}) {
     const clientId = await register();
     const p = pkce();
     const { reqId } = await authorize(clientId, p, opts.cookie);
     const l = await login(reqId, password, opts);
-    if (!l.code) return { clientId, login: l };
-    const t = await token({ grant_type: 'authorization_code', code: l.code, code_verifier: p.verifier, client_id: clientId, redirect_uri: REDIRECT });
-    return { clientId, login: l, tokens: t.json };
+    return { clientId, verifier: p.verifier, code: l.code, login: l };
+  }
+
+  function exchange({ clientId, verifier, code }) {
+    return token({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: REDIRECT });
+  }
+
+  // celé prihlásenie: registrácia, /authorize, heslo, výmena kódu za tokeny
+  async function fullLogin(password, opts = {}) {
+    const c = await codeFor(password, opts);
+    if (!c.code) return { clientId: c.clientId, login: c.login };
+    const t = await exchange(c);
+    return { clientId: c.clientId, login: c.login, tokens: t.json };
   }
 
   async function tool(accessToken, name, args = {}) {
@@ -135,5 +145,5 @@ export function client(base) {
     return { status: r.status, html: await r.text(), cookie: (r.headers.get('set-cookie') || '').split(';')[0] || null };
   }
 
-  return { register, pkce, authorize, login, token, fullLogin, tool, setup };
+  return { register, pkce, authorize, login, token, codeFor, exchange, fullLogin, tool, setup };
 }

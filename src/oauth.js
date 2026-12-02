@@ -217,7 +217,9 @@ export class OwnerOAuthProvider {
 
     this.pending.delete(reqId);
     const code = rand(32);
+    this.store.reload();
     this.codes.set(code, {
+      generation: this.generation(), // kód vydaný pred odhlásením všetkých zariadení sa už nedá vymeniť
       clientId: pending.clientId,
       challenge: params.codeChallenge,
       redirectUri: params.redirectUri,
@@ -229,18 +231,28 @@ export class OwnerOAuthProvider {
     res.redirect(302, back.href);
   }
 
+  // Počítadlo odhlásení všetkých zariadení (uložené v oauth.json, takže ho zvýši aj --revoke-all z iného procesu).
+  generation() {
+    return this.store.data.generation || 0;
+  }
+
+  validCode(client, c) {
+    this.store.reload();
+    return !!c && c.clientId === client.client_id && c.expires >= Date.now() && c.generation === this.generation();
+  }
+
   async challengeForAuthorizationCode(client, code) {
     const c = this.codes.get(code);
-    if (!c || c.clientId !== client.client_id || c.expires < Date.now()) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
+    if (!this.validCode(client, c)) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
     return c.challenge;
   }
 
   async exchangeAuthorizationCode(client, code, _verifier, redirectUri) {
     const c = this.codes.get(code);
     this.codes.delete(code);
-    if (!c || c.clientId !== client.client_id || c.expires < Date.now()) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
+    if (!this.validCode(client, c)) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
     if (redirectUri && redirectUri !== c.redirectUri) throw new InvalidGrantError('redirect_uri nesedí');
-    this.store.reload();
+    // validCode() práve načítal aktuálny stav, medzi tým a issue() nie je await
     return this.issue(client.client_id, c.scopes, c.resource);
   }
 
@@ -290,13 +302,16 @@ export class OwnerOAuthProvider {
   }
 
   // Odhlási všetky zariadenia (spúšťa sa z príkazového riadku: node src/server.js --revoke-all).
-  // Zruší aj zapamätané zariadenia, inak by sa z nich dalo znova pripojiť bez hesla.
+  // Zruší aj zapamätané zariadenia, inak by sa z nich dalo znova pripojiť bez hesla, a zneplatní
+  // už vydané autorizačné kódy (zvýšením počítadla), aby sa nedali vymeniť za nové tokeny.
   revokeAll() {
     this.store.reload();
     this.store.data.access = {};
     this.store.data.refresh = {};
     this.store.data.owner = {};
+    this.store.data.generation = this.generation() + 1;
     this.store.save();
+    this.codes.clear();
   }
 
   gc() {

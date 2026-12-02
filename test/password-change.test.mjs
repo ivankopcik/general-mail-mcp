@@ -5,13 +5,16 @@
 import { GM, LOGIN_PASSWORD, OLD_MAILBOX_PASSWORD, check, section, finish, client } from './lib.mjs';
 
 const { BASE, MODE } = process.env;
-const { register, pkce, authorize, token, fullLogin, tool, setup } = client(BASE);
+const { register, pkce, authorize, token, codeFor, exchange, fullLogin, tool, setup } = client(BASE);
 
 await section(`[P1] zmena hesla cez ${MODE === 'setup' ? '/setup' : 'prihlásenie novým heslom'} odhlási všetky zariadenia`, async () => {
   const before = await fullLogin(LOGIN_PASSWORD, { ip: '10.1.0.1' });
   check('token pred zmenou hesla funguje', (await tool(before.tokens.access_token, 'list_accounts')).httpStatus === 200);
   const oldPw = await fullLogin(OLD_MAILBOX_PASSWORD, { ip: '10.1.0.2' });
   check('staré uložené heslo pred zmenou ešte prejde (porovná sa lokálne)', !!oldPw.tokens?.access_token, JSON.stringify(oldPw.login));
+  // útočník so starým heslom si vypýta kód tesne pred zmenou hesla a vymení ho až po nej
+  const pendingCode = await codeFor(OLD_MAILBOX_PASSWORD, { ip: '10.1.0.6' });
+  check('kód získaný starým heslom pred zmenou vydaný', !!pendingCode.code);
 
   if (MODE === 'setup') {
     const r = await setup({ pw_ivan: GM.pass });
@@ -26,6 +29,8 @@ await section(`[P1] zmena hesla cez ${MODE === 'setup' ? '/setup' : 'prihláseni
     check('  nový token funguje a heslo je uložené', (await tool(n.tokens.access_token, 'list_accounts')).data?.accounts?.[0]?.configured === true);
   }
 
+  const ex = await exchange(pendingCode);
+  check('kód vydaný pred zmenou hesla sa už nedá vymeniť za tokeny', ex.status === 400 && ex.json.error === 'invalid_grant', JSON.stringify(ex));
   check('starý access token neplatí', (await tool(before.tokens.access_token, 'list_accounts')).httpStatus === 401);
   check('token získaný starým heslom neplatí', (await tool(oldPw.tokens.access_token, 'list_accounts')).httpStatus === 401);
   const rt = await token({ grant_type: 'refresh_token', refresh_token: before.tokens.refresh_token, client_id: before.clientId });

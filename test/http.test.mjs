@@ -7,7 +7,7 @@ import nodemailer from 'nodemailer';
 import { REPO, GM, LOGIN_PASSWORD, check, section, finish, client } from './lib.mjs';
 
 const BASE = process.env.BASE;
-const { register, pkce, authorize, login, token, fullLogin, tool } = client(BASE);
+const { register, pkce, authorize, login, token, codeFor, exchange, fullLogin, tool } = client(BASE);
 
 // počet chybných prihlásení, ktoré server započítal (pokus s odpoveďou 429 sa nepočíta)
 let failedLogins = 0;
@@ -142,7 +142,11 @@ await section('[8] čítanie neoznačí mail ako prečítaný, archív a kôš l
 
 await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke nevráti zrušené tokeny', async () => {
   const s = await fullLogin(LOGIN_PASSWORD, { ip: '10.0.2.1' });
+  const pendingCode = await codeFor(LOGIN_PASSWORD, { ip: '10.0.2.3' }); // kód vydaný, ale ešte nevymenený
+  check('autorizačný kód pred revoke-all vydaný', !!pendingCode.code);
   execFileSync(process.execPath, ['src/server.js', '--revoke-all'], { cwd: REPO, env: process.env, stdio: 'pipe' });
+  const ex = await exchange(pendingCode);
+  check('kód vydaný pred revoke-all (iný proces) sa už nedá vymeniť za tokeny', ex.status === 400 && ex.json.error === 'invalid_grant', JSON.stringify(ex));
   const rv = await fetch(BASE + '/revoke', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ token: 'neexistuje', client_id: s.clientId }) });
   check('/revoke odpovie 200', rv.status === 200, String(rv.status));
