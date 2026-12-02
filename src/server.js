@@ -1,0 +1,171 @@
+import express from 'express';
+import { rateLimit } from 'express-rate-limit';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
+import { config } from './config.js';
+import crypto from 'node:crypto';
+import { OwnerOAuthProvider, messagePage, renderPage, escapeHtml } from './oauth.js';
+import { setPasswords } from './secrets.js';
+import { Accounts } from './mail.js';
+import { buildServer } from './tools.js';
+
+const provider = new OwnerOAuthProvider();
+
+if (process.argv.includes('--revoke-all')) {
+  provider.revokeAll();
+  console.log('Všetky tokeny zrušené. Každé zariadenie sa musí znova prihlásiť.');
+  process.exit(0);
+}
+
+const accounts = new Accounts(config.accounts);
+
+// Prihlásenie Claude aj heslom k (predvolenej) schránke: overí sa priamo na IMAP serveri.
+provider.verifyMailboxPassword = async password => {
+  const acc = accounts.get();
+  const r = await acc.testCredentials(password);
+  if (r.imap !== 'ok') return false;
+  if (!acc.acc.imap.pass && acc.imapPass() !== password) {
+    setPasswords(acc.id, { imap: password });
+    await acc.close().catch(() => {});
+    console.log(`[login] heslo k schránke ${acc.id} overené a uložené`);
+  }
+  return true;
+};
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS || 1));
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
+
+// OAuth: /.well-known/*, /authorize, /token, /register, /revoke
+app.use(mcpAuthRouter({
+  provider,
+  issuerUrl: new URL(config.publicUrl),
+  resourceServerUrl: new URL(config.mcpUrl),
+  scopesSupported: ['mail'],
+  resourceName: config.serverName,
+  clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
+}));
+
+app.post('/oauth/login',
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false }),
+  express.urlencoded({ extended: false, limit: '10kb' }),
+  (req, res) => provider.handleLogin(req, res).catch(err => {
+    console.error('[login]', err);
+    res.status(500).type('html').send(messagePage('Chyba', 'Prihlásenie zlyhalo.'));
+  }));
+
+const bearer = requireBearerAuth({
+  verifier: provider,
+  resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(new URL(config.mcpUrl)),
+});
+
+// MCP endpoint (Streamable HTTP, bezstavový režim)
+app.post('/mcp', bearer, express.json({ limit: '2mb' }), async (req, res) => {
+  const server = buildServer(accounts);
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  res.on('close', () => { transport.close(); server.close(); });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error('[mcp]', err);
+    if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
+  }
+});
+
+const notAllowed = (req, res) => res.status(405).set('Allow', 'POST')
+  .json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed' }, id: null });
+app.get('/mcp', bearer, notAllowed);
+app.delete('/mcp', bearer, notAllowed);
+
+// ---------- /setup: zadanie hesla k schránke priamo na serveri (heslo nejde cez chat) ----------
+const setupOk = token => {
+  if (!config.setupToken || typeof token !== 'string') return false;
+  const a = crypto.createHash('sha256').update(token).digest();
+  const b = crypto.createHash('sha256').update(config.setupToken).digest();
+  return crypto.timingSafeEqual(a, b);
+};
+
+function setupPage(token, results = {}) {
+  const rows = accounts.all().map(a => {
+    const r = results[a.id];
+    let status = a.hasPassword() ? '<div class="st ok">Heslo je nastavené.</div>' : '<div class="st">Heslo zatiaľ nie je zadané.</div>';
+    if (r) {
+      status = r.imap === 'ok'
+        ? `<div class="st ok">Prihlásenie funguje${r.smtp === 'ok' ? ', odosielanie tiež' : r.smtp === 'error' ? `, ale odosielanie nie: ${escapeHtml(r.smtp_error)}` : ''}. Uložené.</div>`
+        : `<div class="st bad">Prihlásenie zlyhalo: ${escapeHtml(r.imap_error)}. Nič som neuložil.</div>`;
+    }
+    return `<div class="acc"><label for="pw-${a.id}"><strong>${escapeHtml(a.acc.email)}</strong></label>${status}
+<input id="pw-${a.id}" type="password" name="pw_${a.id}" autocomplete="off" placeholder="${a.hasPassword() ? 'Nechaj prázdne, ak nemeníš' : 'Heslo k schránke'}"></div>`;
+  }).join('');
+  return renderPage(`${config.serverName} – nastavenie`, `<form class="card" method="post" action="/setup">
+<h1>${escapeHtml(config.serverName)}</h1>
+<p>Zadaj heslo k schránke, rovnaké ako v Apple Mail. Uloží sa len na tomto serveri, až keď overím, že prihlásenie funguje.</p>
+<input type="hidden" name="token" value="${escapeHtml(token)}">${rows}
+<div class="row"><button class="primary" type="submit">Overiť a uložiť</button></div></form>`);
+}
+
+const setupLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false });
+app.get('/setup', setupLimiter, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!setupOk(req.query.token)) return res.status(404).type('html').send(messagePage('Nenájdené', 'Tento odkaz neplatí.'));
+  res.type('html').send(setupPage(req.query.token));
+});
+app.post('/setup', setupLimiter, express.urlencoded({ extended: false, limit: '10kb' }), async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const token = req.body?.token;
+  if (!setupOk(token)) return res.status(404).type('html').send(messagePage('Nenájdené', 'Tento odkaz neplatí.'));
+  const results = {};
+  let anyOk = false;
+  for (const a of accounts.all()) {
+    const pw = req.body[`pw_${a.id}`];
+    if (typeof pw !== 'string' || !pw) continue;
+    const r = await a.testCredentials(pw);
+    results[a.id] = r;
+    if (r.imap === 'ok') {
+      setPasswords(a.id, { imap: pw });
+      anyOk = true;
+      await a.close().catch(() => {});
+      console.log(`[setup] heslo pre ${a.id} overené a uložené (smtp: ${r.smtp})`);
+    } else {
+      console.log(`[setup] heslo pre ${a.id} neprešlo: ${r.imap_error}`);
+    }
+  }
+  if (anyOk) provider.createOwnerSession(res);
+  res.type('html').send(setupPage(token, results));
+});
+
+// /healthz = beží proces; /healthz?deep=1 overí aj IMAP a SMTP (len zo servera samotného)
+app.get('/healthz', async (req, res) => {
+  const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  if (req.query.deep === '1' && local) {
+    const results = await Promise.all(accounts.all().map(a => a.health()));
+    res.json({ ok: results.every(r => r.imap === 'ok' && r.smtp !== 'error'), accounts: results });
+    return;
+  }
+  res.json({ ok: true, server: config.serverName });
+});
+
+app.get('/', (req, res) => res.type('html').send(messagePage(config.serverName,
+  `MCP server pre e-mail. Do Claude ho pridaj ako vlastný konektor s adresou ${config.mcpUrl}`)));
+
+app.use((req, res) => res.status(404).json({ error: 'not_found' }));
+
+const httpServer = app.listen(config.port, () => {
+  console.log(`[server] ${config.serverName} beží na porte ${config.port}, verejná adresa ${config.mcpUrl}`);
+});
+
+const shutdown = async () => {
+  httpServer.close();
+  await accounts.closeAll();
+  process.exit(0);
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

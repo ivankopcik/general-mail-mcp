@@ -1,0 +1,153 @@
+// Konfigurácia: server z premenných prostredia (.env), účty zo súboru accounts.json.
+
+import fs from 'node:fs';
+
+function fail(msg) {
+  console.error('[config] ' + msg);
+  process.exit(1);
+}
+
+function req(name) {
+  const v = process.env[name];
+  if (!v || !String(v).trim()) fail(`Chýba povinná premenná ${name}`);
+  return String(v).trim();
+}
+
+function opt(name, def) {
+  const v = process.env[name];
+  return v === undefined || v === '' ? def : String(v).trim();
+}
+
+function asBool(v, def) {
+  if (v === undefined || v === null || v === '') return def;
+  if (typeof v === 'boolean') return v;
+  return ['1', 'true', 'yes', 'ano', 'áno', 'on'].includes(String(v).toLowerCase());
+}
+
+function secret(obj, key, where) {
+  // heslo priamo ("password") alebo odkaz na premennú prostredia ("password_env")
+  if (obj?.[key]) return String(obj[key]);
+  const envName = obj?.[key + '_env'];
+  if (envName) {
+    const v = process.env[envName];
+    if (!v) fail(`${where}: premenná prostredia ${envName} nie je nastavená`);
+    return v;
+  }
+  return '';
+}
+
+function normalizeAccount(raw, index) {
+  const where = `accounts.json[${index}]`;
+  if (!raw || typeof raw !== 'object') fail(`${where}: neplatný záznam`);
+  const email = String(raw.email || raw.imap?.user || '').trim().toLowerCase();
+  if (!email) fail(`${where}: chýba email`);
+  const id = String(raw.id || email.split('@')[0]).trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) fail(`${where}: id "${id}" smie obsahovať len a-z, 0-9, - a _`);
+
+  const imap = raw.imap || {};
+  if (!imap.host) fail(`${where}: chýba imap.host`);
+  const imapUser = String(imap.user || email);
+  const imapPass = secret(imap, 'password', where + '.imap');
+  if (!imapPass && !process.env.SETUP_TOKEN) fail(`${where}: chýba imap.password alebo imap.password_env (alebo nastav SETUP_TOKEN a zadaj heslo cez /setup)`);
+
+  let smtp = null;
+  if (raw.smtp && raw.smtp.host) {
+    const port = Number(raw.smtp.port || 465);
+    smtp = {
+      host: String(raw.smtp.host),
+      port,
+      secure: asBool(raw.smtp.secure, port === 465),
+      user: String(raw.smtp.user || imapUser),
+      pass: secret(raw.smtp, 'password', where + '.smtp'), // prázdne = rovnaké ako IMAP
+      rejectUnauthorized: asBool(raw.smtp.tls_verify, true),
+    };
+  }
+
+  return {
+    id,
+    email,
+    name: String(raw.name || ''),
+    imap: {
+      host: String(imap.host),
+      port: Number(imap.port || 993),
+      secure: asBool(imap.secure, Number(imap.port || 993) === 993),
+      user: imapUser,
+      pass: imapPass,
+      rejectUnauthorized: asBool(imap.tls_verify, true),
+    },
+    smtp,
+    canSend: !!smtp && asBool(raw.send_enabled, true),
+    saveSent: asBool(raw.save_sent, true), // Gmail ukladá odoslané sám -> nastav false
+    signature: raw.signature ? String(raw.signature) : '',
+    mailboxes: {
+      archive: raw.mailboxes?.archive || '',
+      trash: raw.mailboxes?.trash || '',
+      drafts: raw.mailboxes?.drafts || '',
+      sent: raw.mailboxes?.sent || '',
+    },
+  };
+}
+
+function loadAccounts() {
+  const file = opt('ACCOUNTS_FILE', '/config/accounts.json');
+  let list = null;
+  if (process.env.ACCOUNTS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.ACCOUNTS_JSON);
+      list = Array.isArray(parsed) ? parsed : parsed.accounts;
+    } catch (err) {
+      fail(`ACCOUNTS_JSON nie je platný JSON: ${err.message}`);
+    }
+  } else if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      list = Array.isArray(parsed) ? parsed : parsed.accounts;
+    } catch (err) {
+      fail(`Súbor ${file} nie je platný JSON: ${err.message}`);
+    }
+  } else if (process.env.IMAP_HOST) {
+    // jednoduchý režim: jeden účet z premenných prostredia
+    list = [{
+      id: opt('ACCOUNT_ID', ''),
+      email: opt('ACCOUNT_EMAIL', process.env.IMAP_USER),
+      name: opt('ACCOUNT_NAME', ''),
+      imap: { host: process.env.IMAP_HOST, port: opt('IMAP_PORT', 993), user: process.env.IMAP_USER, password_env: 'IMAP_PASSWORD' },
+      smtp: process.env.SMTP_HOST ? { host: process.env.SMTP_HOST, port: opt('SMTP_PORT', 465), user: opt('SMTP_USER', ''), password_env: process.env.SMTP_PASSWORD ? 'SMTP_PASSWORD' : undefined } : null,
+    }];
+  }
+  if (!Array.isArray(list) || !list.length) fail(`Nenašiel som žiadny účet. Vytvor ${file} (vzor: accounts.example.json).`);
+  const accounts = list.map(normalizeAccount);
+  const ids = new Set();
+  for (const a of accounts) {
+    if (ids.has(a.id)) fail(`Duplicitné id účtu: ${a.id}`);
+    ids.add(a.id);
+  }
+  return accounts;
+}
+
+const publicUrl = req('PUBLIC_URL').replace(/\/+$/, '');
+const loginPassword = req('LOGIN_PASSWORD');
+if (loginPassword.length < 12) fail('LOGIN_PASSWORD musí mať aspoň 12 znakov');
+
+const accounts = loadAccounts();
+const defaultAccount = opt('DEFAULT_ACCOUNT', accounts[0].id);
+if (!accounts.some(a => a.id === defaultAccount)) fail(`DEFAULT_ACCOUNT "${defaultAccount}" nie je v zozname účtov`);
+
+export const config = {
+  port: Number(opt('PORT', '3000')),
+  publicUrl,
+  mcpUrl: publicUrl + '/mcp',
+  serverName: opt('SERVER_NAME', 'FBC Mail'),
+  loginPassword,
+  dataDir: opt('DATA_DIR', '/data'),
+  allowedRedirectHosts: opt('ALLOWED_REDIRECT_HOSTS', 'claude.ai,claude.com,localhost,127.0.0.1')
+    .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+  accessTokenTtl: Number(opt('ACCESS_TOKEN_TTL_HOURS', '24')) * 3600,
+  refreshTokenTtl: Number(opt('REFRESH_TOKEN_TTL_DAYS', '180')) * 86400,
+  sendLimitPerHour: Number(opt('SEND_LIMIT_PER_HOUR', '40')),
+  maxAttachmentBytes: Number(opt('MAX_ATTACHMENT_MB', '20')) * 1024 * 1024,
+  accounts,
+  defaultAccount,
+  logLevel: opt('LOG_LEVEL', 'info'),
+  setupToken: opt('SETUP_TOKEN', ''),
+};
