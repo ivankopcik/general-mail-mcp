@@ -162,7 +162,7 @@ export const config = {
   serverName: opt('SERVER_NAME', 'FBC Mail'),
   loginPassword,
   dataDir: opt('DATA_DIR', '/data'),
-  allowedRedirectHosts: opt('ALLOWED_REDIRECT_HOSTS', 'claude.ai,claude.com,localhost,127.0.0.1')
+  allowedRedirectHosts: opt('ALLOWED_REDIRECT_HOSTS', 'claude.ai,claude.com,chatgpt.com,localhost,127.0.0.1')
     .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
   accessTokenTtl: Math.round(num('ACCESS_TOKEN_TTL_HOURS', 24, { max: 24 * 365 }) * 3600),
   refreshTokenTtl: Math.round(num('REFRESH_TOKEN_TTL_DAYS', 180, { max: 3650 }) * 86400),

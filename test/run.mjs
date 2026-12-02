@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ImapFlow } from 'imapflow';
-import { REPO, GM, OLD_MAILBOX_PASSWORD, serverEnv } from './lib.mjs';
+import { REPO, GM, GM2, OLD_MAILBOX_PASSWORD, serverEnv } from './lib.mjs';
 
 const CONTAINER = 'fbc-mail-mcp-test-greenmail';
 const IMAGE = 'greenmail/standalone:2.1.3';
@@ -23,7 +23,7 @@ async function startGreenMail() {
   docker(['rm', '-f', CONTAINER]);
   const opts = [
     '-Dgreenmail.setup.test.smtp', '-Dgreenmail.setup.test.imap', '-Dgreenmail.hostname=0.0.0.0',
-    `-Dgreenmail.users=ivan:${GM.pass}@test.local`, '-Dgreenmail.users.login=email', '-Dgreenmail.verbose=false',
+    `-Dgreenmail.users=ivan:${GM.pass}@test.local,druhy:${GM2.pass}@test.local`, '-Dgreenmail.users.login=email', '-Dgreenmail.verbose=false',
   ].join(' ');
   const r = docker(['run', '-d', '--name', CONTAINER,
     '-p', `127.0.0.1:${GM.imapPort}:3143`, '-p', `127.0.0.1:${GM.smtpPort}:3025`,
@@ -32,15 +32,18 @@ async function startGreenMail() {
 
   // počkaj na IMAP a vytvor priečinky, ktoré má bežná schránka (GreenMail má len INBOX)
   for (let i = 0; ; i++) {
-    const c = new ImapFlow({ host: GM.host, port: GM.imapPort, secure: false, auth: { user: GM.user, pass: GM.pass }, logger: false });
-    c.on('error', () => {});
     try {
-      await c.connect();
-      for (const m of ['Drafts', 'Sent', 'Trash', 'Archive']) await c.mailboxCreate(m);
-      await c.logout();
+      for (const u of [GM, GM2]) {
+        const c = new ImapFlow({ host: GM.host, port: GM.imapPort, secure: false, auth: { user: u.user, pass: u.pass }, logger: false });
+        c.on('error', () => {});
+        try {
+          await c.connect();
+          for (const m of ['Drafts', 'Sent', 'Trash', 'Archive']) await c.mailboxCreate(m);
+          await c.logout();
+        } catch (err) { try { c.close(); } catch {} throw err; }
+      }
       return;
     } catch (err) {
-      try { c.close(); } catch {}
       if (i >= 120) throw new Error('GreenMail neodpovedá: ' + err.message);
       await sleep(500);
     }

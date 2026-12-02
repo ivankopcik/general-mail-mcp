@@ -791,6 +791,7 @@ export class Accounts {
   constructor(list) {
     this.map = new Map(list.map(a => [a.id, new Account(a)]));
   }
+  get defaultId() { return config.defaultAccount; }
   all() { return [...this.map.values()]; }
   get(idOrEmail) {
     if (!idOrEmail) return this.map.get(config.defaultAccount);
@@ -798,6 +799,25 @@ export class Accounts {
     const acc = this.map.get(key) || this.all().find(a => a.acc.email === key);
     if (!acc) throw new MailError(`Účet "${idOrEmail}" neexistuje. Dostupné: ${[...this.map.keys()].join(', ')}`, 'unknown_account');
     return acc;
+  }
+  // Pohľad len na vybrané účty (pre pripojenie, ktoré má prístup len k niektorým schránkam).
+  // Predvolený je config.defaultAccount, ak je medzi nimi, inak prvý povolený. Účty (a ich IMAP spojenia) sú zdieľané.
+  subset(ids) {
+    const allowed = new Set(ids);
+    const list = this.all().filter(a => allowed.has(a.id));
+    const defaultId = allowed.has(config.defaultAccount) ? config.defaultAccount : list[0]?.id;
+    return {
+      defaultId,
+      all: () => list,
+      get(idOrEmail) {
+        const key = idOrEmail ? String(idOrEmail).trim().toLowerCase() : defaultId;
+        const acc = list.find(a => a.id === key || a.acc.email === key);
+        if (!acc) {
+          throw new MailError(`Účet "${idOrEmail ?? ''}" neexistuje alebo k nemu toto pripojenie nemá prístup. Dostupné: ${list.map(a => a.id).join(', ') || 'žiadne'}`, 'unknown_account');
+        }
+        return acc;
+      },
+    };
   }
   async closeAll() { await Promise.all(this.all().map(a => a.close().catch(() => {}))); }
 }

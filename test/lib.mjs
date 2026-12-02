@@ -8,6 +8,8 @@ export const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 
 // Testovací poštový server (GreenMail) a testovacie heslá. Nič z toho nie je skutočné.
 export const GM = { host: '127.0.0.1', imapPort: 3143, smtpPort: 3025, user: 'ivan@test.local', pass: 'TestHeslo-12345' };
+// druhá schránka (na výber schránok pre jedno pripojenie); heslo má priamo v konfigurácii
+export const GM2 = { user: 'druhy@test.local', pass: 'DruheHeslo-12345' };
 export const LOGIN_PASSWORD = 'LoginHeslo-123456';
 export const SETUP_TOKEN = 'setup-token-test-123';
 export const OLD_MAILBOX_PASSWORD = 'StareHeslo-98765';
@@ -29,6 +31,11 @@ export function serverEnv({ port, dataDir, extra = {} }) {
       id: 'ivan', email: GM.user, name: 'Ivan Test',
       // GreenMail neponúka STARTTLS, preto v testoch výslovne require_tls: false
       imap: { host: GM.host, port: GM.imapPort, secure: false, require_tls: false },
+      smtp: { host: GM.host, port: GM.smtpPort, secure: false, require_tls: false },
+      mailboxes: { archive: 'Archive', trash: 'Trash', drafts: 'Drafts', sent: 'Sent' },
+    }, {
+      id: 'druhy', email: GM2.user, name: 'Druhý Test',
+      imap: { host: GM.host, port: GM.imapPort, secure: false, require_tls: false, password: GM2.pass },
       smtp: { host: GM.host, port: GM.smtpPort, secure: false, require_tls: false },
       mailboxes: { archive: 'Archive', trash: 'Trash', drafts: 'Drafts', sent: 'Sent' },
     }]),
@@ -87,11 +94,14 @@ export function client(base) {
   }
 
   // ip ide do X-Forwarded-For (server dôveruje 1 proxy), aby sa dali skúšať rôzne adresy
-  async function login(reqId, password, { ip = '10.0.0.1', cookie } = {}) {
+  // accounts: zaškrtnuté schránky (predvolene všetky)
+  async function login(reqId, password, { ip = '10.0.0.1', cookie, accounts = ['ivan', 'druhy'] } = {}) {
+    const body = new URLSearchParams({ req_id: reqId ?? '', password: password ?? '', action: 'allow' });
+    for (const a of accounts) body.append('accounts', a);
     const r = await fetch(base + '/oauth/login', {
       method: 'POST', redirect: 'manual',
       headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': ip, ...(cookie ? { cookie } : {}) },
-      body: new URLSearchParams({ req_id: reqId ?? '', password: password ?? '', action: 'allow' }),
+      body,
     });
     const loc = r.headers.get('location');
     const setCookie = r.headers.get('set-cookie');

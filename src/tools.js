@@ -35,7 +35,7 @@ const SEND = { readOnlyHint: false, destructiveHint: true, idempotentHint: false
 export function buildServer(accounts) {
   const accountIds = accounts.all().map(a => a.id);
   const account = z.string().optional()
-    .describe(`Účet (id alebo e-mail). Dostupné: ${accountIds.join(', ')}. Predvolený: ${config.defaultAccount}`);
+    .describe(`Účet (id alebo e-mail). Dostupné: ${accountIds.join(', ')}. Predvolený: ${accounts.defaultId}`);
   const pick = a => accounts.get(a);
 
   const server = new McpServer(
@@ -55,7 +55,7 @@ export function buildServer(accounts) {
     description: 'E-mailové účty, ku ktorým má server prístup, a či z nich vie odosielať.',
     inputSchema: {},
     annotations: READ,
-  }, wrap(async () => ({ accounts: accounts.all().map(a => a.info()) })));
+  }, wrap(async () => ({ accounts: accounts.all().map(a => ({ ...a.info(), default: a.id === accounts.defaultId })) })));
 
   server.registerTool('list_mailboxes', {
     title: 'Zoznam priečinkov',

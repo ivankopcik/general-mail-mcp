@@ -238,18 +238,21 @@ export class OwnerOAuthProvider {
     }
 
     const clientName = this.store.data.clients[pending.clientId]?.client_name || 'Claude';
-    // prázdne heslo nie je pokus o uhádnutie, nepočíta sa
-    if (typeof password !== 'string' || !password) {
-      res.status(401).type('html').send(loginPage({ reqId, clientName, error: 'Zadaj heslo.' }));
-      return;
-    }
+    // Schránky, ku ktorým bude mať toto pripojenie prístup (zaškrtávanie na prihlasovacej stránke).
+    const known = new Set(config.accounts.map(a => a.id));
+    const raw = req.body?.accounts;
+    const selected = [...new Set((Array.isArray(raw) ? raw : raw ? [raw] : []).map(String))];
+    const page = (status, error) => res.status(status).type('html').send(loginPage({ reqId, clientName, error, selected }));
+    // prázdne heslo ani chýbajúci výber nie sú pokusy o uhádnutie, nepočítajú sa
+    if (typeof password !== 'string' || !password) return page(401, 'Zadaj heslo.');
+    if (!selected.length) return page(400, 'Vyber aspoň jednu schránku.');
+    if (selected.some(id => !known.has(id))) return page(400, 'Neznáma schránka.');
 
     const ok = await this.checkPassword(password, { owner: !!ownerKey });
     if (!ok) {
       this.recordFailure(key, { global: !ownerKey });
       await new Promise(r => setTimeout(r, 800));
-      res.status(401).type('html').send(loginPage({ reqId, clientName, error: 'Nesprávne heslo.' }));
-      return;
+      return page(401, 'Nesprávne heslo.');
     }
     // Cookie znova až po overení: prihlásenie novým heslom k schránke medzitým odhlási všetky zariadenia
     // (aj toto), vtedy treba vydať novú.
@@ -267,6 +270,7 @@ export class OwnerOAuthProvider {
       redirectUri: params.redirectUri,
       resource: params.resource?.href,
       scopes: params.scopes?.length ? params.scopes : SCOPES,
+      accounts: selected, // id účtov, ku ktorým má pripojenie prístup
       expires: Date.now() + CODE_TTL_MS,
     });
     back.searchParams.set('code', code);
@@ -295,7 +299,7 @@ export class OwnerOAuthProvider {
     if (!this.validCode(client, c)) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
     if (redirectUri && redirectUri !== c.redirectUri) throw new InvalidGrantError('redirect_uri nesedí');
     // validCode() práve načítal aktuálny stav, medzi tým a issue() nie je await
-    return this.issue(client.client_id, c.scopes, c.resource);
+    return this.issue(client.client_id, c.scopes, c.resource, c.accounts);
   }
 
   async exchangeRefreshToken(client, refreshToken) {
@@ -305,17 +309,19 @@ export class OwnerOAuthProvider {
     if (!r || r.clientId !== client.client_id || r.expiresAt < now()) throw new InvalidGrantError('Neplatný refresh token');
     delete this.store.data.refresh[h]; // rotácia: starý refresh token prestane platiť
     // issue() už znova nenačítava súbor, inak by mohol vrátiť práve zmazaný refresh token
-    return this.issue(client.client_id, r.scopes, r.resource);
+    return this.issue(client.client_id, r.scopes, r.resource, r.accounts);
   }
 
   // Volajúci musí tesne predtým zavolať store.reload() (bez await medzi tým), aby sa neprepísali zmeny iného procesu.
-  issue(clientId, scopes, resource) {
+  // accounts: id povolených účtov; chýba len pri tokenoch spred zavedenia výberu (tie majú prístup ku všetkým).
+  issue(clientId, scopes, resource, accounts) {
     this.store.prune();
     const access = rand(32);
     const refresh = rand(32);
     const t = now();
-    this.store.data.access[sha(access)] = { clientId, scopes, resource, expiresAt: t + config.accessTokenTtl };
-    this.store.data.refresh[sha(refresh)] = { clientId, scopes, resource, expiresAt: t + config.refreshTokenTtl };
+    const acc = Array.isArray(accounts) ? { accounts } : {};
+    this.store.data.access[sha(access)] = { clientId, scopes, resource, ...acc, expiresAt: t + config.accessTokenTtl };
+    this.store.data.refresh[sha(refresh)] = { clientId, scopes, resource, ...acc, expiresAt: t + config.refreshTokenTtl };
     this.store.save();
     return {
       access_token: access,
@@ -330,7 +336,11 @@ export class OwnerOAuthProvider {
     this.store.reload();
     const a = this.store.data.access[sha(token)];
     if (!a || a.expiresAt < now()) throw new InvalidTokenError('Neplatný alebo expirovaný token');
-    return { token, clientId: a.clientId, scopes: a.scopes, expiresAt: a.expiresAt, resource: a.resource ? new URL(a.resource) : undefined };
+    return {
+      token, clientId: a.clientId, scopes: a.scopes, expiresAt: a.expiresAt,
+      resource: a.resource ? new URL(a.resource) : undefined,
+      extra: Array.isArray(a.accounts) ? { accounts: a.accounts } : undefined,
+    };
   }
 
   async revokeToken(client, { token }) {
@@ -378,16 +388,21 @@ input[type=password]{width:100%;padding:12px;border:1px solid var(--line);border
 .row{display:flex;gap:10px;margin-top:18px}
 button{flex:1;padding:12px;border-radius:9px;border:1px solid var(--line);background:transparent;color:var(--ink);font-size:15px;cursor:pointer}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.err{color:var(--err);font-size:14px;margin:10px 0 0}`;
+.err{color:var(--err);font-size:14px;margin:10px 0 0}
+.boxes{border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin:0 0 16px}.boxes legend{font-size:14px;padding:0 4px}
+.chk{display:flex;gap:8px;align-items:center;margin:6px 0;font-size:15px}`;
 
-function loginPage({ reqId, clientName, error }) {
+function loginPage({ reqId, clientName, error, selected = [] }) {
   // heslo k schránke sa overuje pri predvolenom účte (server.js: accounts.get())
   const loginAccount = config.accounts.find(a => a.id === config.defaultAccount) || config.accounts[0];
   return `<!doctype html><html lang="sk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(config.serverName)} – prihlásenie</title><style>${css}</style></head><body>
 <form class="card" method="post" action="/oauth/login">
 <h1>${escapeHtml(config.serverName)}</h1>
-<p>${escapeHtml(clientName)} žiada prístup k schránkam <strong>${escapeHtml(config.accounts.map(a => a.email).join(', '))}</strong>. Bude môcť čítať maily, presúvať ich do archívu alebo koša, ukladať koncepty a odosielať maily.</p>
+<p>${escapeHtml(clientName)} žiada prístup k e-mailu. V zaškrtnutých schránkach bude môcť čítať maily, presúvať ich do archívu alebo koša, ukladať koncepty a odosielať maily.</p>
+<fieldset class="boxes"><legend>Prístup k schránkam</legend>
+${config.accounts.map(a => `<label class="chk"><input type="checkbox" name="accounts" value="${escapeHtml(a.id)}"${selected.includes(a.id) ? ' checked' : ''}> ${escapeHtml(a.email)}</label>`).join('\n')}
+</fieldset>
 <p>Povoľ len vtedy, ak si pripojenie práve spustil ty sám.</p>
 <input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
 <label for="pw">Heslo k schránke ${escapeHtml(loginAccount.email)}</label>

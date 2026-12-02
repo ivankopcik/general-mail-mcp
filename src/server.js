@@ -93,7 +93,9 @@ const mcpBodyLimit = Math.ceil(config.maxAttachmentBytes * 4 / 3) + 2 * 1024 * 1
 
 // MCP endpoint (Streamable HTTP, bezstavový režim)
 app.post('/mcp', bearer, express.json({ limit: mcpBodyLimit }), async (req, res) => {
-  const server = buildServer(accounts);
+  // pripojenie vidí len schránky, ktoré vlastník zaškrtol pri prihlásení (staršie tokeny bez výberu: všetky)
+  const allowed = req.auth?.extra?.accounts;
+  const server = buildServer(Array.isArray(allowed) ? accounts.subset(allowed) : accounts);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => { transport.close(); server.close(); });
   try {

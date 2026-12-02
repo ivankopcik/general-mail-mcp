@@ -163,6 +163,41 @@ await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke
   check('zrušená cookie zapamätaného zariadenia už neplatí (server vydá novú)', l.status === 302 && /^fbc_owner=/.test(l.cookie || '') && l.cookie !== ownerCookie, JSON.stringify(l));
 });
 
+await section('[11] výber schránok: pripojenie vidí len zaškrtnuté schránky', async () => {
+  const clientId = await register();
+  const page = await authorize(clientId, pkce());
+  check('prihlasovacia stránka ponúka obe schránky na výber', page.html.includes('value="ivan"') && page.html.includes('value="druhy"') && !/checked/.test(page.html));
+
+  const none = await login(page.reqId, LOGIN_PASSWORD, { ip: '10.0.3.1', accounts: [] });
+  check('bez vybranej schránky sa neprihlási (400, nepočíta sa ako pokus)', none.status === 400 && !none.code, JSON.stringify(none));
+  const { reqId: rUnknown } = await authorize(clientId, pkce());
+  const unknown = await login(rUnknown, LOGIN_PASSWORD, { ip: '10.0.3.1', accounts: ['neexistuje'] });
+  check('neznáma schránka sa odmietne (400)', unknown.status === 400 && !unknown.code);
+
+  const only = await fullLogin(LOGIN_PASSWORD, { ip: '10.0.3.2', accounts: ['druhy'] });
+  const AT2 = only.tokens.access_token;
+  const la = await tool(AT2, 'list_accounts');
+  check('list_accounts ukáže len vybranú schránku, a tá je predvolená',
+    la.data.accounts.length === 1 && la.data.accounts[0].id === 'druhy' && la.data.accounts[0].default === true, JSON.stringify(la.data));
+  const le = await tool(AT2, 'list_emails', { limit: 1 });
+  check('nástroj bez parametra account pracuje s vybranou schránkou', !le.isError && le.data.account === 'druhy', JSON.stringify(le.data).slice(0, 200));
+  for (const a of ['ivan', GM.user]) {
+    const r = await tool(AT2, 'list_emails', { account: a, limit: 1 });
+    check(`k nevybranej schránke (${a}) prístup nie je`, r.isError && r.data.error === 'unknown_account', JSON.stringify(r.data));
+  }
+  const send = await tool(AT2, 'save_draft', { account: 'ivan', body: 'x' });
+  check('ani koncept do nevybranej schránky', send.isError && send.data.error === 'unknown_account');
+
+  const rt = await token({ grant_type: 'refresh_token', refresh_token: only.tokens.refresh_token, client_id: only.clientId });
+  const la2 = await tool(rt.json.access_token, 'list_accounts');
+  check('obmedzenie platí aj po obnove tokenu', la2.data.accounts.map(a => a.id).join(',') === 'druhy', JSON.stringify(la2.data));
+
+  const both = await fullLogin(LOGIN_PASSWORD, { ip: '10.0.3.3' });
+  const lb = await tool(both.tokens.access_token, 'list_accounts');
+  check('s oboma zaškrtnutými vidí obe, predvolená je prvá z konfigurácie',
+    lb.data.accounts.map(a => a.id + (a.default ? '*' : '')).join(',') === 'ivan*,druhy', JSON.stringify(lb.data));
+});
+
 await section('[10] globálny limit 10 chybných pokusov; zapamätané zariadenie má vlastný limit', async () => {
   // zapamätané zariadenie získa každé úspešné prihlásenie (ešte pred vyčerpaním globálneho limitu)
   const fresh = await codeFor(LOGIN_PASSWORD, { ip: '10.0.8.1' });

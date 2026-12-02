@@ -165,5 +165,20 @@ await section('[U7] zapamätané zariadenia: strop, vyhadzovanie podľa použiti
   check('len neplatné cookies -> nie je zapamätané zariadenie', p.ownerKey(req('fbc_owner=a; fbc_owner=b')) === null);
 });
 
+await section('[U9] výber schránok pre pripojenie: pohľad na účty a token', async () => {
+  const view = accounts.subset(['druhy']);
+  check('pohľad obsahuje len vybraný účet a ten je predvolený', view.all().map(a => a.id).join(',') === 'druhy' && view.defaultId === 'druhy' && view.get().id === 'druhy');
+  check('vybraný účet sa nájde aj podľa e-mailu', view.get('druhy@test.local').id === 'druhy');
+  const e = (() => { try { view.get('ivan'); } catch (err) { return err; } })();
+  check('nevybraný účet -> unknown_account', e?.code === 'unknown_account', e?.message);
+  check('predvolený z konfigurácie ostáva predvoleným, ak je vybraný', accounts.subset(['druhy', 'ivan']).defaultId === 'ivan');
+
+  const p = new OwnerOAuthProvider();
+  const t1 = p.issue('klient', ['mail'], undefined, ['druhy']);
+  check('token nesie vybrané schránky', JSON.stringify((await p.verifyAccessToken(t1.access_token)).extra) === '{"accounts":["druhy"]}');
+  const t2 = p.issue('klient', ['mail'], undefined);
+  check('starší token bez výberu nemá obmedzenie (prístup ku všetkým)', (await p.verifyAccessToken(t2.access_token)).extra === undefined);
+});
+
 await accounts.closeAll();
 finish();
