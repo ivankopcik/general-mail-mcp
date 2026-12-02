@@ -165,7 +165,7 @@ app.post('/setup', setupLimiter, express.urlencoded({ extended: false, limit: '1
     }
   }
   // až po prípadnom odhlásení všetkých zariadení: tento prehliadač ostane zapamätaný
-  if (anyOk) provider.createOwnerSession(res);
+  if (anyOk) provider.rememberDevice(req, res);
   res.type('html').send(setupPage(token, results, { revoked }));
 });
 

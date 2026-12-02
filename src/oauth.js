@@ -22,9 +22,10 @@ const MAX_FAILURES_PER_SOURCE = 5; // jedna IP adresa alebo jedno zapamätané z
 const MAX_FAILURES_GLOBAL = 10;    // spolu, proti hádaniu z mnohých adries
 const MAX_OWNER_SESSIONS = 50;     // najviac zapamätaných zariadení naraz
 // Neznáme heslo overujeme aj na IMAP serveri schránky. Neúspešné pokusy tam obmedzíme, aby poskytovateľ
-// (fail2ban) nezablokoval IP adresu servera alebo samotnú schránku.
+// (fail2ban) nezablokoval IP adresu servera alebo samotnú schránku. Dva oddelené limity: cudzie pokusy
+// a spoločný pre všetky zapamätané zariadenia (cudzí ho nevyčerpajú). Spolu teda najviac 4 za hodinu.
 const IMAP_CHECK_WINDOW_MS = 60 * 60 * 1000;
-const MAX_IMAP_CHECK_FAILURES = 3;
+const MAX_IMAP_CHECK_FAILURES = 2; // na jeden limit
 
 const safeEqual = (a, b) => crypto.timingSafeEqual(
   crypto.createHash('sha256').update(String(a)).digest(),
@@ -80,7 +81,7 @@ export class OwnerOAuthProvider {
     this.pending = new Map();  // reqId -> {clientId, params, expires}
     this.failures = [];             // časy neúspešných prihlásení (všetky adresy spolu)
     this.failuresByKey = new Map(); // 'ip:…' alebo 'owner:…' -> časy neúspešných prihlásení
-    this.imapCheckFailures = new Map(); // 'global' alebo 'owner:…' -> časy neúspešných overení hesla na IMAP
+    this.imapCheckFailures = { others: [], owner: [] }; // neúspešné overenia hesla na IMAP ({ at }), menia sa na mieste
     // nastaví server.js: { matchesKnown(pw) – lokálne porovnanie s uloženým heslom, verifyRemote(pw) – overenie na IMAP }
     this.mailboxPassword = null;
     const store = this.store;
@@ -128,12 +129,22 @@ export class OwnerOAuthProvider {
     const tok = rand(32);
     const days = 365;
     const owner = this.store.data.owner = this.store.data.owner || {};
-    owner[sha(tok)] = { expiresAt: now() + days * 86400 };
-    // strop počtu zapamätaných zariadení (napr. prehliadače, ktoré cookies neuchovávajú): najstaršie preč
-    const keys = Object.keys(owner).sort((a, b) => owner[a].expiresAt - owner[b].expiresAt);
+    owner[sha(tok)] = { expiresAt: now() + days * 86400, lastUsed: now() };
+    // strop počtu zapamätaných zariadení (napr. prehliadače, ktoré cookies neuchovávajú):
+    // preč idú tie, ktoré sa najdlhšie nepoužili (nie najstaršie, to býva hlavný prehliadač)
+    const used = k => owner[k].lastUsed || owner[k].expiresAt - days * 86400;
+    const keys = Object.keys(owner).sort((a, b) => used(a) - used(b));
     for (const k of keys.slice(0, Math.max(0, keys.length - MAX_OWNER_SESSIONS))) delete owner[k];
     this.store.save();
     res.append('Set-Cookie', `${OWNER_COOKIE}=${tok}; Max-Age=${days * 86400}; Path=/; HttpOnly; Secure; SameSite=Lax`);
+  }
+
+  // Po úspešnom overení hesla: platné zapamätané zariadenie si poznačí použitie, inak dostane nové.
+  rememberDevice(req, res) {
+    const key = this.ownerKey(req);
+    if (!key) { this.createOwnerSession(res); return; }
+    this.store.data.owner[key].lastUsed = now(); // ownerKey práve načítal aktuálny stav
+    this.store.save();
   }
 
   // Hash platnej cookie zapamätaného zariadenia, inak null. Prejde všetky cookies s týmto menom
@@ -151,9 +162,9 @@ export class OwnerOAuthProvider {
     return null;
   }
 
-  // imapBudget: z ktorého limitu sa čerpá overenie neznámeho hesla na IMAP. Cudzie pokusy čerpajú
-  // spoločný 'global'; zapamätané zariadenie má vlastný, takže mu ho cudzie pokusy nevyčerpajú.
-  async checkPassword(password, { imapBudget = 'global' } = {}) {
+  // owner: pokus zo zapamätaného zariadenia, overenie na IMAP čerpá limit zapamätaných zariadení
+  // (cudzie pokusy ho nevyčerpajú), inak limit cudzích pokusov.
+  async checkPassword(password, { owner = false } = {}) {
     if (typeof password !== 'string' || !password) return false;
     if (safeEqual(password, config.loginPassword)) return true;
     const mp = this.mailboxPassword;
@@ -162,17 +173,19 @@ export class OwnerOAuthProvider {
     if (!mp.verifyRemote) return false;
     // Overenie na IMAP serveri len v obmedzenom počte. Pokus rezervujeme ešte pred await,
     // aby súbežné požiadavky nepreskočili limit; pri úspechu rezerváciu vrátime.
+    // Zoznam sa mení len na mieste (nikdy sa nenahrádza kópiou), aby súbežné overenia vracali
+    // rezerváciu do toho istého zoznamu.
+    const list = this.imapCheckFailures[owner ? 'owner' : 'others'];
     const since = Date.now() - IMAP_CHECK_WINDOW_MS;
-    const used = (this.imapCheckFailures.get(imapBudget) || []).filter(t => t > since);
-    if (used.length >= MAX_IMAP_CHECK_FAILURES) { this.imapCheckFailures.set(imapBudget, used); return false; }
-    const slot = Date.now();
-    used.push(slot);
-    this.imapCheckFailures.set(imapBudget, used);
+    for (let i = list.length - 1; i >= 0; i--) if (list[i].at <= since) list.splice(i, 1);
+    if (list.length >= MAX_IMAP_CHECK_FAILURES) return false;
+    const slot = { at: Date.now() };
+    list.push(slot);
     let ok = false;
     try { ok = await mp.verifyRemote(password); } catch { ok = false; }
     if (ok) {
-      const i = used.indexOf(slot);
-      if (i >= 0) used.splice(i, 1);
+      const i = list.indexOf(slot);
+      if (i >= 0) list.splice(i, 1);
     }
     return ok;
   }
@@ -231,16 +244,16 @@ export class OwnerOAuthProvider {
       return;
     }
 
-    const ok = await this.checkPassword(password, { imapBudget: ownerKey ? 'owner:' + ownerKey : 'global' });
+    const ok = await this.checkPassword(password, { owner: !!ownerKey });
     if (!ok) {
       this.recordFailure(key, { global: !ownerKey });
       await new Promise(r => setTimeout(r, 800));
       res.status(401).type('html').send(loginPage({ reqId, clientName, error: 'Nesprávne heslo.' }));
       return;
     }
-    // Znova až po overení: prihlásenie novým heslom k schránke medzitým odhlási všetky zariadenia
-    // (aj toto), vtedy treba vydať novú cookie.
-    if (!this.ownerKey(req)) this.createOwnerSession(res);
+    // Cookie znova až po overení: prihlásenie novým heslom k schránke medzitým odhlási všetky zariadenia
+    // (aj toto), vtedy treba vydať novú.
+    this.rememberDevice(req, res);
 
     this.pending.delete(reqId);
     const code = rand(32);
@@ -349,8 +362,6 @@ export class OwnerOAuthProvider {
     for (const [k, v] of this.pending) if (v.expires < t) this.pending.delete(k);
     const since = t - FAIL_WINDOW_MS;
     for (const [key, list] of this.failuresByKey) if (!list.some(x => x > since)) this.failuresByKey.delete(key);
-    const imapSince = t - IMAP_CHECK_WINDOW_MS;
-    for (const [key, list] of this.imapCheckFailures) if (!list.some(x => x > imapSince)) this.imapCheckFailures.delete(key);
   }
 }
 

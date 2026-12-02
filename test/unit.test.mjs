@@ -90,8 +90,8 @@ await section('[U6] OAuth: overenie hesla na IMAP je obmedzené, známe heslo sa
     verifyRemote: async () => { remoteCalls++; await new Promise(r => setTimeout(r, 20)); return false; },
   };
   const res = await Promise.all(Array.from({ length: 10 }, (_, i) => p.checkPassword('zle' + i)));
-  check('10 súbežných chybných hesiel -> najviac 3 pokusy na IMAP', remoteCalls === 3 && res.every(x => x === false), `remote=${remoteCalls}`);
-  check('známe heslo prejde bez IMAP', (await p.checkPassword('zname-heslo')) === true && remoteCalls === 3);
+  check('10 súbežných chybných hesiel -> najviac 2 pokusy na IMAP', remoteCalls === 2 && res.every(x => x === false), `remote=${remoteCalls}`);
+  check('známe heslo prejde bez IMAP', (await p.checkPassword('zname-heslo')) === true && remoteCalls === 2);
   check('LOGIN_PASSWORD prejde', (await p.checkPassword(config.loginPassword)) === true);
   check('prázdne heslo a iný typ ako reťazec neprejdú', (await p.checkPassword('')) === false && (await p.checkPassword(['zname-heslo'])) === false);
 
@@ -99,20 +99,49 @@ await section('[U6] OAuth: overenie hesla na IMAP je obmedzené, známe heslo sa
   let n = 0;
   p2.mailboxPassword = { matchesKnown: () => false, verifyRemote: async pw => { n++; return pw === 'dobre'; } };
   for (let i = 0; i < 5; i++) await p2.checkPassword('dobre');
-  const used = (p2.imapCheckFailures.get('global') || []).length;
+  const used = p2.imapCheckFailures.others.length;
   check('úspešné overenia na IMAP limit nevyčerpajú', n === 5 && used === 0, `n=${n} f=${used}`);
 
-  // cudzie pokusy vyčerpajú spoločný limit, zapamätané zariadenie má vlastný
+  // cudzie pokusy vyčerpajú svoj limit, zapamätané zariadenia majú vlastný (spoločný pre všetky)
   const p4 = new OwnerOAuthProvider();
   let calls = 0;
   p4.mailboxPassword = { matchesKnown: () => false, verifyRemote: async pw => { calls++; return pw === 'nove-heslo'; } };
-  for (let i = 0; i < 3; i++) await p4.checkPassword('zle' + i);
-  check('po 3 cudzích pokusoch sa nové heslo na IMAP už neoverí', (await p4.checkPassword('nove-heslo')) === false && calls === 3);
-  check('zapamätané zariadenie má vlastný limit overení a nové heslo overí', (await p4.checkPassword('nove-heslo', { imapBudget: 'owner:abc' })) === true && calls === 4);
+  for (let i = 0; i < 2; i++) await p4.checkPassword('zle' + i);
+  check('po 2 cudzích pokusoch sa nové heslo na IMAP už neoverí', (await p4.checkPassword('nove-heslo')) === false && calls === 2);
+  check('zapamätané zariadenie má vlastný limit a nové heslo overí', (await p4.checkPassword('nove-heslo', { owner: true })) === true && calls === 3);
+  for (let i = 0; i < 5; i++) await p4.checkPassword('preklep' + i, { owner: true });
+  check('spolu najviac 4 neúspešné overenia na IMAP za hodinu (2 cudzie + 2 zo zapamätaných)', calls === 5, `volaní IMAP: ${calls}`);
+
+  // súbežné overenia: úspešné vráti rezerváciu, aj keď medzitým zlyhalo iné
+  const p5 = new OwnerOAuthProvider();
+  p5.mailboxPassword = { matchesKnown: () => false, verifyRemote: async pw => {
+    await new Promise(r => setTimeout(r, pw === 'dobre' ? 60 : 10)); return pw === 'dobre'; } };
+  const [okSlow, badFast] = await Promise.all([p5.checkPassword('dobre'), p5.checkPassword('zle')]);
+  check('súbežne: úspešné overenie sa nezaráta ako chybné', okSlow === true && badFast === false && p5.imapCheckFailures.others.length === 1,
+    `ok=${okSlow} bad=${badFast} zaratané=${p5.imapCheckFailures.others.length}`);
 
   const p3 = new OwnerOAuthProvider();
   p3.mailboxPassword = { matchesKnown: () => { throw new Error('x'); }, verifyRemote: async () => { throw new Error('y'); } };
   check('výnimka pri overovaní neznamená úspech', (await p3.checkPassword('cokolvek')) === false);
+});
+
+await section('[U7] zapamätané zariadenia: strop, vyhadzovanie podľa použitia, viac cookies', async () => {
+  const p = new OwnerOAuthProvider();
+  p.store.data.owner = {};
+  const newCookie = () => { let h = ''; p.createOwnerSession({ append: (_, v) => { h = v; } }); return h.split(';')[0]; };
+  const req = cookie => ({ headers: { cookie } });
+  const first = newCookie();
+  for (let i = 0; i < 49; i++) newCookie();
+  check('50 zapamätaných zariadení', Object.keys(p.store.data.owner).length === 50);
+  // prvé (najstaršie) zariadenie sa práve použilo -> pri prekročení stropu musí ostať
+  const firstKey = p.ownerKey(req(first));
+  p.store.data.owner[firstKey].lastUsed = Math.floor(Date.now() / 1000) + 10;
+  const second = Object.keys(p.store.data.owner).sort((a, b) => p.store.data.owner[a].lastUsed - p.store.data.owner[b].lastUsed)[0];
+  newCookie();
+  check('po prekročení stropu ich je stále 50', Object.keys(p.store.data.owner).length === 50);
+  check('ostalo práve použité zariadenie, preč išlo najdlhšie nepoužité', !!p.ownerKey(req(first)) && !p.store.data.owner[second]);
+  check('platná cookie sa nájde aj za cudzou s rovnakým menom', p.ownerKey(req(`fbc_owner=cudzia; ${first}`)) === firstKey);
+  check('len neplatné cookies -> nie je zapamätané zariadenie', p.ownerKey(req('fbc_owner=a; fbc_owner=b')) === null);
 });
 
 await accounts.closeAll();

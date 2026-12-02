@@ -59,6 +59,7 @@ await section('[3] blokovanie chybných pokusov podľa IP; heslo sa pýta vždy,
   const a2 = await authorize(clientId, pkce(), ownerCookie);
   const l = await login(a2.reqId, GM.pass, { ip: '10.0.0.66', cookie: ownerCookie });
   check('zapamätané zariadenie s heslom prejde aj z blokovanej IP (302 s kódom)', l.status === 302 && !!l.code, JSON.stringify(l));
+  check('  platná cookie ostáva, nová sa nevydá', l.cookie === null, JSON.stringify(l));
   const { reqId: r2 } = await authorize(clientId, pkce());
   const known = await login(r2, GM.pass, { ip: '10.0.0.78' });
   check('známe heslo k schránke prejde aj po vyčerpaní limitu IMAP (porovná sa lokálne)', known.status === 302 && !!known.code, JSON.stringify(known));
@@ -156,10 +157,10 @@ await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke
   check('access token po revoke-all neplatí (401)', (await tool(s.tokens.access_token, 'list_accounts')).httpStatus === 401);
   const rt = await token({ grant_type: 'refresh_token', refresh_token: s.tokens.refresh_token, client_id: s.clientId });
   check('refresh token po revoke-all neplatí', rt.status === 400, JSON.stringify(rt));
-  // zrušená cookie už nevynímá z blokovania: z IP zablokovanej v [3] ani so správnym heslom
+  // zrušená cookie už neplatí: po správnom hesle server vydá novú (platnú by len ponechal, pozri [3])
   const a = await authorize(await register(), pkce(), ownerCookie);
-  const l = await login(a.reqId, GM.pass, { ip: '10.0.0.66', cookie: ownerCookie });
-  check('zrušená cookie zapamätaného zariadenia už neplatí (zo zablokovanej IP 429)', l.status === 429, JSON.stringify(l));
+  const l = await login(a.reqId, GM.pass, { ip: '10.0.2.3', cookie: ownerCookie });
+  check('zrušená cookie zapamätaného zariadenia už neplatí (server vydá novú)', l.status === 302 && /^fbc_owner=/.test(l.cookie || '') && l.cookie !== ownerCookie, JSON.stringify(l));
 });
 
 await section('[10] globálny limit 10 chybných pokusov; zapamätané zariadenie má vlastný limit', async () => {
