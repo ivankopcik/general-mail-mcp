@@ -82,6 +82,8 @@ await section('[4] rotácia refresh tokenu', async () => {
   check('nový access token funguje', r3.httpStatus === 200 && !r3.isError);
   const bad = await tool('neplatny-token', 'list_accounts');
   check('neplatný access token -> 401', bad.httpStatus === 401);
+  const noToken = await fetch(BASE + '/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: '{}' });
+  check('požiadavka bez tokenu -> 401', noToken.status === 401);
 });
 
 await section('[5] prílohy: 3 MB prejdú, nad MAX_ATTACHMENT_MB čitateľná chyba (nie 413)', async () => {
@@ -142,6 +144,54 @@ await section('[8] čítanie neoznačí mail ako prečítaný, archív a kôš l
   check('move_emails vráti mail z koša', !back.isError && back.data.succeeded === 1, JSON.stringify(back.data));
   const ar = await tool(AT, 'archive_emails', { ids: [back.data.moved[0].new_id] });
   check('archive_emails presunie do archívu', !ar.isError && ar.data.destination === 'Archive' && ar.data.succeeded === 1, JSON.stringify(ar.data));
+});
+
+await section('[12] message_id: mail sa nájde aj po presune; odpoveď a preposlanie podľa message_id', async () => {
+  const t = nodemailer.createTransport({ host: GM.host, port: GM.smtpPort, secure: false, ignoreTLS: true });
+  await t.sendMail({ from: { name: 'Odosielateľ Archív', address: 'archiv@test.local' }, to: GM.user, subject: 'Na archiváciu', text: 'telo' });
+  t.close();
+  await new Promise(r => setTimeout(r, 500));
+  const found = await tool(AT, 'search_emails', { subject: 'Na archiváciu' });
+  const m = found.data?.emails?.[0];
+  check('mail nájdený v INBOX aj s message_id', !!m?.message_id && m.mailbox === 'INBOX', JSON.stringify(found.data).slice(0, 300));
+  const ar = await tool(AT, 'archive_emails', { ids: [m.id] });
+  check('mail archivovaný (id sa zmenilo)', ar.data?.succeeded === 1, JSON.stringify(ar.data));
+
+  const stale = await tool(AT, 'get_email', { id: m.id });
+  check('staré id v INBOX -> not_found s radou použiť message_id', stale.isError && stale.data.error === 'not_found' && /message_id/.test(stale.data.message), JSON.stringify(stale.data));
+  const byMid = await tool(AT, 'get_email', { message_id: m.message_id });
+  check('get_email podľa message_id nájde mail v archíve', !byMid.isError && byMid.data.mailbox === 'Archive' && byMid.data.subject === 'Na archiváciu', JSON.stringify(byMid.data).slice(0, 300));
+  const bare = await tool(AT, 'get_email', { message_id: m.message_id.replace(/^<|>$/g, '') });
+  check('  aj bez lomených zátvoriek', !bare.isError && bare.data.id === byMid.data.id, JSON.stringify(bare.data).slice(0, 200));
+  const fallback = await tool(AT, 'get_email', { id: m.id, message_id: m.message_id });
+  check('  id aj message_id: keď id v priečinku už nie je, nájde mail podľa message_id', !fallback.isError && fallback.data.mailbox === 'Archive');
+
+  const d = await tool(AT, 'save_draft', { reply_to_message_id: m.message_id, body: 'odpoveď na archivovaný mail' });
+  check('save_draft s reply_to_message_id: príjemca, predmet a vlákno', !d.isError && d.data.to.length === 1 && /archiv@test\.local/.test(d.data.to[0])
+    && d.data.subject === 'Re: Na archiváciu' && d.data.in_reply_to === m.message_id, JSON.stringify(d.data));
+  const s = await tool(AT, 'send_email', { reply_to_message_id: m.message_id, body: 'odoslaná odpoveď' });
+  check('send_email s reply_to_message_id odošle odpoveď', !s.isError && s.data.sent === true && s.data.replied_to?.mailbox === 'Archive'
+    && s.data.replied_to?.id === byMid.data.id, JSON.stringify(s.data).slice(0, 400));
+  const answered = await imap(async c => {
+    await c.mailboxOpen('Archive', { readOnly: true });
+    return (await c.fetchOne(String(byMid.data.id), { flags: true }, { uid: true }))?.flags?.has('\\Answered');
+  });
+  check('  pôvodný mail v archíve je označený ako zodpovedaný', answered === true);
+  const fw = await tool(AT, 'forward_email', { message_id: m.message_id, to: ['preposlat@test.local'] });
+  check('forward_email podľa message_id', !fw.isError && fw.data.sent === true && fw.data.forwarded?.mailbox === 'Archive', JSON.stringify(fw.data).slice(0, 300));
+
+  const none = await tool(AT, 'get_email', { message_id: '<neexistuje-123@test.local>' });
+  check('neexistujúce message_id -> not_found', none.isError && none.data.error === 'not_found', JSON.stringify(none.data));
+  const empty = await tool(AT, 'get_email', {});
+  check('bez id aj message_id -> invalid_argument', empty.isError && empty.data.error === 'invalid_argument', JSON.stringify(empty.data));
+  const badMid = await tool(AT, 'get_email', { message_id: 'a b' });
+  check('neplatné message_id -> invalid_argument', badMid.isError && badMid.data.error === 'invalid_argument', JSON.stringify(badMid.data));
+  const noFwd = await tool(AT, 'forward_email', { to: ['x@test.local'] });
+  check('forward_email bez id aj message_id nič neodošle', noFwd.isError && noFwd.data.error === 'invalid_argument', JSON.stringify(noFwd.data));
+
+  // hľadanie podľa textu: do logu ide len názov filtra a počet, nie hľadaný text (overuje run.mjs)
+  const q = await tool(AT, 'search_emails', { query: 'TajnyHladanyText', since: '2020-01-01' });
+  check('search_emails podľa textu', !q.isError && q.data.total === 0, JSON.stringify(q.data).slice(0, 200));
 });
 
 await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke nevráti zrušené tokeny', async () => {

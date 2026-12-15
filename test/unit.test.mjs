@@ -1,6 +1,7 @@
 // Testy priamo nad triedami Account a OwnerOAuthProvider proti GreenMail.
 // Prostredie (ACCOUNTS_JSON, DATA_DIR, …) nastavuje run.mjs ešte pred importom config.js.
 
+import crypto from 'node:crypto';
 import { GM, check, section, finish } from './lib.mjs';
 
 const { config } = await import('../src/config.js');
@@ -178,6 +179,39 @@ await section('[U9] výber schránok pre pripojenie: pohľad na účty a token',
   check('token nesie vybrané schránky', JSON.stringify((await p.verifyAccessToken(t1.access_token)).extra) === '{"accounts":["druhy"]}');
   const t2 = p.issue('klient', ['mail'], undefined);
   check('starší token bez výberu nemá obmedzenie (prístup ku všetkým)', (await p.verifyAccessToken(t2.access_token)).extra === undefined);
+});
+
+await section('[U10] expirovaný token: odmietne sa, ale log vie povedať, komu patril', async () => {
+  const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+  const nowS = () => Math.floor(Date.now() / 1000);
+  const p = new OwnerOAuthProvider();
+  const t = p.issue('klient-exp', ['mail'], undefined, ['ivan']);
+  const rec = p.store.data.access[sha(t.access_token)];
+  rec.expiresAt = nowS() - 2 * 3600;
+  const err = await p.verifyAccessToken(t.access_token).catch(e => e);
+  check('expirovaný token sa odmietne', err instanceof Error, String(err));
+  const why = p.rejectedTokenReason(t.access_token);
+  check('dôvod: komu a pred akým časom expiroval', /^neznámy\(klient\): token expiroval pred 2 h/.test(why), why);
+  p.store.prune();
+  check('expirovaný token (len hash) ostane 7 dní', !!p.store.data.access[sha(t.access_token)]);
+  rec.expiresAt = nowS() - 8 * 86400;
+  p.store.prune();
+  check('po 7 dňoch sa zmaže', !p.store.data.access[sha(t.access_token)]);
+  check('neznámy token', /^neznámy token/.test(p.rejectedTokenReason('nic')));
+  const ref = p.store.data.refresh[sha(t.refresh_token)];
+  ref.expiresAt = nowS() - 1;
+  p.store.prune();
+  check('expirovaný refresh token sa maže hneď ako doteraz', !p.store.data.refresh[sha(t.refresh_token)]);
+});
+
+await section('[U11] message_id: nájde mail v inom priečinku, presná zhoda', async () => {
+  const mid = `<u11-${Date.now()}@test.local>`;
+  await acc.withClient(c => c.append('Archive', `From: a@test.local\r\nTo: ivan@test.local\r\nSubject: u11\r\nMessage-ID: ${mid}\r\n\r\nx`, []));
+  await acc.withClient(c => c.append('INBOX', `From: a@test.local\r\nTo: ivan@test.local\r\nSubject: u11 iny\r\nMessage-ID: <x${mid.slice(1)}\r\n\r\nx`, []));
+  const loc = await acc.locateByMessageId(mid, 'INBOX');
+  check('nájde v archíve, nie mail s podobným Message-ID v INBOX', loc.mailbox === 'Archive', JSON.stringify(loc));
+  const m = await acc.resolveOne({ message_id: mid.slice(1, -1) });
+  check('resolveOne bez zátvoriek vráti správny mail', m.subject === 'u11' && m.mailbox === 'Archive', JSON.stringify({ s: m.subject, b: m.mailbox }));
 });
 
 await accounts.closeAll();

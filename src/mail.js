@@ -481,8 +481,58 @@ export class Account {
 
   async getOne(id, mailbox, opts = {}) {
     const [m] = await this.getEmails({ ids: [id], mailbox, ...opts });
-    if (!m || m.error) throw new MailError(`[${this.id}] Mail ${id} v priečinku ${mailbox} neexistuje.`, 'not_found');
+    if (!m || m.error) {
+      throw new MailError(`[${this.id}] Mail ${id} v priečinku ${mailbox} neexistuje. ID platí len v priečinku, v ktorom si mail našiel `
+        + '(pole mailbox vo výsledku), a po presune (napr. archivácii) sa zmení. Zadaj správny mailbox, alebo mail nájdi podľa '
+        + 'message_id (pri odpovedi reply_to_message_id), to sa presunom nemení.', 'not_found');
+    }
     return m;
+  }
+
+  // Nájde mail podľa Message-ID (to sa na rozdiel od UID pri presune nemení). Hľadá najprv v zadanom priečinku,
+  // potom v doručenej pošte, archíve, odoslaných, konceptoch a koši. Vráti { id, mailbox }.
+  async locateByMessageId(messageId, preferred) {
+    const bare = String(messageId ?? '').trim().replace(/^<(.*)>$/, '$1');
+    if (!bare || /[\s<>"]/.test(bare)) throw new MailError(`Neplatné message_id "${String(messageId ?? '').slice(0, 200)}".`, 'invalid_argument');
+    const wanted = `<${bare}>`;
+    if (!this.special) await this.listMailboxes({ withCounts: false });
+    const s = this.special || {};
+    const boxes = [...new Set([preferred, 'INBOX', s.archive, s.sent, s.drafts, s.trash].filter(Boolean))];
+    for (const box of boxes) {
+      let uid = null;
+      try {
+        uid = await this.withMailbox(box, { readOnly: true }, async c => {
+          const found = (await c.search({ header: { 'message-id': wanted } }, { uid: true })) || [];
+          if (!found.length) return null;
+          // HEADER hľadá podreťazec, preto ešte presná zhoda
+          for await (const m of c.fetch(found.join(','), { uid: true, envelope: true }, { uid: true })) {
+            if ((m.envelope?.messageId || '').trim() === wanted) return m.uid;
+          }
+          return null;
+        });
+      } catch (err) {
+        if (err.code === 'mailbox_not_found') continue;
+        throw err;
+      }
+      if (uid) return { id: uid, mailbox: box };
+    }
+    throw new MailError(`[${this.id}] Mail s message_id ${wanted} som nenašiel (hľadal som v: ${boxes.join(', ')}).`, 'not_found');
+  }
+
+  // Jeden mail podľa id (v priečinku mailbox) alebo message_id. Ak je zadané oboje a id v priečinku už nie je
+  // (mail sa medzitým presunul), nájde ho podľa message_id.
+  async resolveOne({ id, message_id, mailbox = 'INBOX' }, opts = {}) {
+    const hasId = id !== undefined && id !== null && id !== '';
+    if (!hasId && !message_id) throw new MailError('Zadaj id mailu alebo message_id.', 'invalid_argument');
+    if (hasId) {
+      try {
+        return await this.getOne(id, mailbox, opts);
+      } catch (err) {
+        if (!(err.code === 'not_found' && message_id)) throw err;
+      }
+    }
+    const loc = await this.locateByMessageId(message_id, mailbox);
+    return this.getOne(loc.id, loc.mailbox, opts);
   }
 
   // ----- zmeny (bez trvalého mazania) -----
@@ -548,8 +598,8 @@ export class Account {
   }
 
   // Doplní príjemcov, predmet a väzbu na pôvodný mail pri odpovedi.
-  async replyContext({ reply_to_id, mailbox = 'INBOX', reply_all = false, quote = true }) {
-    const orig = await this.getOne(reply_to_id, mailbox, { max_chars: 20000 });
+  async replyContext({ reply_to_id, reply_to_message_id, mailbox = 'INBOX', reply_all = false, quote = true }) {
+    const orig = await this.resolveOne({ id: reply_to_id, message_id: reply_to_message_id, mailbox }, { max_chars: 20000 });
     const me = this.acc.email;
     const base = orig.reply_to?.length ? orig.reply_to : (orig.from ? [orig.from] : []);
     let to = base.filter(a => a.email !== me).map(fmtAddr);
@@ -589,11 +639,11 @@ export class Account {
   }
 
   // Uloží koncept do Konceptov (Apple Mail ho zobrazí na Macu aj iPhone). Neodosiela.
-  async saveDraft({ to, cc, bcc, subject, body, reply_to_id, mailbox = 'INBOX', reply_all = false, signature = true, quote = false }) {
+  async saveDraft({ to, cc, bcc, subject, body, reply_to_id, reply_to_message_id, mailbox = 'INBOX', reply_all = false, signature = true, quote = false }) {
     if (!body || !String(body).trim()) throw new MailError('Koncept nemá text.', 'invalid_argument');
     const drafts = await this.specialMailbox('drafts');
     let ctx = null;
-    if (reply_to_id) ctx = await this.replyContext({ reply_to_id, mailbox, reply_all, quote });
+    if (reply_to_id || reply_to_message_id) ctx = await this.replyContext({ reply_to_id, reply_to_message_id, mailbox, reply_all, quote });
 
     const toList = cleanList(to).length ? cleanList(to) : (ctx?.to || []);
     const ccList = cleanList(cc).length ? cleanList(cc) : (ctx?.cc || []);
@@ -676,10 +726,10 @@ export class Account {
     };
   }
 
-  async sendEmail({ to, cc, bcc, subject, body, html, reply_to_id, mailbox = 'INBOX', reply_all = false, signature = true, quote = true, attachments }) {
+  async sendEmail({ to, cc, bcc, subject, body, html, reply_to_id, reply_to_message_id, mailbox = 'INBOX', reply_all = false, signature = true, quote = true, attachments }) {
     if (!body || !String(body).trim()) throw new MailError('Mail nemá text.', 'invalid_argument');
     let ctx = null;
-    if (reply_to_id) ctx = await this.replyContext({ reply_to_id, mailbox, reply_all, quote });
+    if (reply_to_id || reply_to_message_id) ctx = await this.replyContext({ reply_to_id, reply_to_message_id, mailbox, reply_all, quote });
     const toList = cleanList(to).length ? cleanList(to) : (ctx?.to || []);
     const ccList = cleanList(cc).length ? cleanList(cc) : (ctx?.cc || []);
     const finalSubject = subject || ctx?.subject || '';
@@ -693,14 +743,16 @@ export class Account {
       attachments: this.decodeAttachments(attachments),
     });
     if (ctx) {
-      await this.markEmails({ ids: [reply_to_id], mailbox, answered: true }).catch(() => {});
-      result.replied_to = { id: Number(reply_to_id), mailbox };
+      // pôvodný mail tam, kde sa naozaj našiel (pri message_id to môže byť napr. archív)
+      const { id: origId, mailbox: origBox } = ctx.orig;
+      await this.markEmails({ ids: [origId], mailbox: origBox, answered: true }).catch(() => {});
+      result.replied_to = { id: origId, mailbox: origBox, message_id: ctx.orig.message_id };
     }
     return { ...result, to: toList, cc: ccList, subject: finalSubject };
   }
 
-  async forwardEmail({ id, mailbox = 'INBOX', to, cc, bcc, note = '', include_attachments = true, signature = true }) {
-    const orig = await this.getOne(id, mailbox, { max_chars: 100000, withContent: include_attachments });
+  async forwardEmail({ id, message_id, mailbox = 'INBOX', to, cc, bcc, note = '', include_attachments = true, signature = true }) {
+    const orig = await this.resolveOne({ id, message_id, mailbox }, { max_chars: 100000, withContent: include_attachments });
     const header = [
       '---------- Preposlaná správa ----------',
       `Od: ${orig.from ? fmtAddr(orig.from) : ''}`,
@@ -726,7 +778,7 @@ export class Account {
       references: [...(orig.references || []), orig.message_id].filter(Boolean),
       attachments,
     });
-    return { ...result, forwarded: { id: Number(id), mailbox }, subject, attachments: attachments.length };
+    return { ...result, forwarded: { id: orig.id, mailbox: orig.mailbox, message_id: orig.message_id }, subject, attachments: attachments.length };
   }
 
   // Odošle existujúci koncept z Konceptov a koncept potom odstráni (ako Apple Mail).

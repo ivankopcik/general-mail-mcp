@@ -26,6 +26,9 @@ const MAX_OWNER_SESSIONS = 50;     // najviac zapamätaných zariadení naraz
 // a spoločný pre všetky zapamätané zariadenia (cudzí ho nevyčerpajú). Spolu teda najviac 4 za hodinu.
 const IMAP_CHECK_WINDOW_MS = 60 * 60 * 1000;
 const MAX_IMAP_CHECK_FAILURES = 2; // na jeden limit
+// Expirovaný access token (len hash) ostane ešte 7 dní v oauth.json. Neplatí, ale log vďaka nemu vie povedať,
+// ktorému klientovi expiroval (napr. Claude si zabudol obnoviť prihlásenie).
+const KEEP_EXPIRED_ACCESS_S = 7 * 86400;
 
 const safeEqual = (a, b) => crypto.timingSafeEqual(
   crypto.createHash('sha256').update(String(a)).digest(),
@@ -74,7 +77,8 @@ class Store {
   prune() {
     const t = now();
     for (const k of ['access', 'refresh', 'owner']) {
-      for (const [h, v] of Object.entries(this.data[k] || {})) if (v.expiresAt && v.expiresAt < t) delete this.data[k][h];
+      const keep = k === 'access' ? KEEP_EXPIRED_ACCESS_S : 0;
+      for (const [h, v] of Object.entries(this.data[k] || {})) if (v.expiresAt && v.expiresAt + keep < t) delete this.data[k][h];
     }
   }
 }
@@ -306,16 +310,22 @@ export class OwnerOAuthProvider {
     return !!c && c.clientId === client.client_id && c.expires >= Date.now() && c.generation === this.generation();
   }
 
+  rejectCode(client) {
+    log(`[oauth] ${this.clientLabel(client.client_id)}: výmena kódu po prihlásení zamietnutá (kód neplatný, použitý alebo expirovaný)`);
+    return new InvalidGrantError('Neplatný alebo expirovaný kód');
+  }
+
+  // SDK najprv overí PKCE cez challengeForAuthorizationCode, až potom volá exchangeAuthorizationCode
   async challengeForAuthorizationCode(client, code) {
     const c = this.codes.get(code);
-    if (!this.validCode(client, c)) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
+    if (!this.validCode(client, c)) throw this.rejectCode(client);
     return c.challenge;
   }
 
   async exchangeAuthorizationCode(client, code, _verifier, redirectUri) {
     const c = this.codes.get(code);
     this.codes.delete(code);
-    if (!this.validCode(client, c)) throw new InvalidGrantError('Neplatný alebo expirovaný kód');
+    if (!this.validCode(client, c)) throw this.rejectCode(client);
     if (redirectUri && redirectUri !== c.redirectUri) throw new InvalidGrantError('redirect_uri nesedí');
     // validCode() práve načítal aktuálny stav, medzi tým a issue() nie je await
     return this.issue(client.client_id, c.scopes, c.resource, c.accounts);
@@ -325,10 +335,19 @@ export class OwnerOAuthProvider {
     this.store.reload();
     const h = sha(refreshToken);
     const r = this.store.data.refresh[h];
-    if (!r || r.clientId !== client.client_id || r.expiresAt < now()) throw new InvalidGrantError('Neplatný refresh token');
+    const label = this.clientLabel(client.client_id);
+    const problem = !r ? 'neznámy alebo už použitý refresh token'
+      : r.clientId !== client.client_id ? 'refresh token patrí inému klientovi'
+        : r.expiresAt < now() ? 'refresh token expiroval' : null;
+    if (problem) {
+      log(`[oauth] ${label}: obnova prihlásenia zamietnutá (${problem})`);
+      throw new InvalidGrantError('Neplatný refresh token');
+    }
     delete this.store.data.refresh[h]; // rotácia: starý refresh token prestane platiť
     // issue() už znova nenačítava súbor, inak by mohol vrátiť práve zmazaný refresh token
-    return this.issue(client.client_id, r.scopes, r.resource, r.accounts);
+    const tokens = this.issue(client.client_id, r.scopes, r.resource, r.accounts);
+    log(`[oauth] ${label}: prihlásenie obnovené`);
+    return tokens;
   }
 
   // Volajúci musí tesne predtým zavolať store.reload() (bez await medzi tým), aby sa neprepísali zmeny iného procesu.
@@ -360,6 +379,27 @@ export class OwnerOAuthProvider {
       resource: a.resource ? new URL(a.resource) : undefined,
       extra: Array.isArray(a.accounts) ? { accounts: a.accounts } : undefined,
     };
+  }
+
+  // Prečo bol access token odmietnutý (do logu). Token sa nevypisuje, len klient, ktorému patril.
+  rejectedTokenReason(token) {
+    this.store.reload();
+    const a = this.store.data.access[sha(token)];
+    if (!a) return 'neznámy token – zrušený, alebo expiroval pred viac ako 7 dňami';
+    const ago = now() - a.expiresAt;
+    if (ago > 0) {
+      const when = ago < 3600 ? `${Math.max(1, Math.round(ago / 60))} min` : ago < 2 * 86400 ? `${Math.round(ago / 3600)} h` : `${Math.round(ago / 86400)} d`;
+      return `${this.clientLabel(a.clientId)}: token expiroval pred ${when}, klient si neobnovil prihlásenie`;
+    }
+    return `${this.clientLabel(a.clientId)}: token je platný, odmietnutý z iného dôvodu`;
+  }
+
+  // Zapíše do logu odmietnutú požiadavku na /mcp (volá server.js, keď bearer auth vráti 401).
+  logRejectedMcp(req) {
+    const h = req.headers.authorization;
+    const m = /^Bearer\s+(\S+)\s*$/i.exec(h || '');
+    const why = !h ? 'chýba token' : !m ? 'chybná hlavička Authorization' : this.rejectedTokenReason(m[1]);
+    log(`[oauth] /mcp odmietnuté: ${why} (IP ${logSafe(req.ip || req.socket?.remoteAddress || '?', 45)})`);
   }
 
   async revokeToken(client, { token }) {

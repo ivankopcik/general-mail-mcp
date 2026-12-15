@@ -105,8 +105,16 @@ try {
   console.log('\n=== HTTP testy (OAuth, MCP nástroje) ===');
   // HTTP testy so zapnutým logom: potom sa overí, čo sa do logu zapísalo (a čo nie)
   const logChecks = log => [
-    ['volania nástrojov (klient, nástroj, schránka, výsledok)', /^\[nástroj\] test\([\w-]{6}\) list_accounts schránka=- ok \d+ms$/m.test(log) && /^\[nástroj\] test\([\w-]{6}\) list_emails schránka=druhy ok \d+ms$/m.test(log)],
+    ['volania nástrojov (klient, nástroj, schránka, výsledok)', /^\[nástroj\] test\([\w-]{6}\) list_accounts schránka=- ok \d+ms$/m.test(log) && /^\[nástroj\] test\([\w-]{6}\) list_emails schránka=druhy ok \d+ms nájdené=\d+$/m.test(log)],
     ['chyba nástroja s kódom', /^\[nástroj\] .* list_emails schránka=ivan CHYBA unknown_account \d+ms$/m.test(log)],
+    ['hľadanie: názvy filtrov a počet nájdených, bez hľadaného textu', /^\[nástroj\] .* search_emails schránka=ivan ok \d+ms hľadanie=query,since nájdené=0$/m.test(log)
+      && /^\[nástroj\] .* search_emails schránka=ivan ok \d+ms hľadanie=subject nájdené=1$/m.test(log) && !log.includes('TajnyHladanyText')],
+    ['odmietnutý /mcp bez tokenu', /^\[oauth\] \/mcp odmietnuté: chýba token \(IP .+\)$/m.test(log)],
+    ['odmietnutý /mcp s neznámym tokenom', /^\[oauth\] \/mcp odmietnuté: neznámy token .*\(IP .+\)$/m.test(log)],
+    ['obnova prihlásenia', /^\[oauth\] test\([\w-]{6}\): prihlásenie obnovené$/m.test(log)],
+    ['zamietnutá obnova prihlásenia s dôvodom', /^\[oauth\] test\([\w-]{6}\): obnova prihlásenia zamietnutá \(neznámy alebo už použitý refresh token\)$/m.test(log)],
+    ['zamietnutá výmena kódu', /^\[oauth\] test\([\w-]{6}\): výmena kódu po prihlásení zamietnutá/m.test(log)],
+    ['žiadne tokeny v logu', !/Bearer|access_token|refresh_token/i.test(log)],
     ['povolené prihlásenie aj s vybranými schránkami', /^\[prihlásenie\] .*: povolené, schránky: druhy \(IP /m.test(log)],
     ['nesprávne heslo', /^\[prihlásenie\] .*: nesprávne heslo \(IP /m.test(log)],
     ['blokovanie po priveľa pokusoch', /^\[prihlásenie\] .*: zablokované, priveľa chybných pokusov/m.test(log)],

@@ -27,6 +27,11 @@ const idT = z.union([z.number().int(), z.string()]);
 const ids = z.array(idT).min(1).max(500).describe('ID mailov (IMAP UID) z list_emails / search_emails');
 const mailbox = z.string().default('INBOX').describe('Priečinok, napr. INBOX, INBOX.Archive');
 const recipients = z.array(z.string()).max(50);
+const messageId = z.string().max(998)
+  .describe('Message-ID mailu (pole message_id z výsledkov). Mail nájde aj vtedy, keď sa medzitým presunul (napr. do archívu), id sa pri presune mení.');
+
+// Filtre hľadania, ktoré sa zapíšu do logu (len názvy, nikdy hodnoty)
+const SEARCH_KEYS = ['query', 'from', 'to', 'subject', 'since', 'before', 'unread_only'];
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -43,10 +48,13 @@ export function buildServer(accounts, { client = '?' } = {}) {
   const pick = a => accounts.get(a);
 
   const server = new McpServer(
-    { name: 'fbc-mail', version: '1.1.0', title: config.serverName },
+    { name: 'fbc-mail', version: '1.2.0', title: config.serverName },
     {
       instructions: `E-mailové účty: ${accounts.all().map(a => `${a.id} (${a.acc.email})`).join(', ')}. `
-        + 'Čítanie mail nikdy neoznačí ako prečítaný. ID mailu je IMAP UID platné v rámci účtu a priečinka. '
+        + 'Čítanie mail nikdy neoznačí ako prečítaný. ID mailu je IMAP UID platné len v rámci účtu a priečinka '
+        + 'a pri presune (archivácia, kôš) sa zmení. Na mail nájdený skôr sa spoľahlivo odkážeš cez message_id '
+        + '(get_email a forward_email: message_id, save_draft a send_email: reply_to_message_id). '
+        + 'search_emails: from, to a subject sú rýchle, query prehľadáva aj telo mailov a vo veľkej schránke trvá aj desiatky sekúnd. '
         + 'Server natrvalo nemaže: trash_emails presúva do koša, späť cez move_emails. '
         + 'send_email, forward_email a send_draft skutočne odošlú mail: použi ich iba na výslovný pokyn používateľa '
         + 'a predtým mu ukáž príjemcov, predmet a text. Pri automatických a plánovaných úlohách nikdy neodosielaj, nanajvýš save_draft. '
@@ -55,7 +63,8 @@ export function buildServer(accounts, { client = '?' } = {}) {
   );
 
   // Každé volanie nástroja jeden riadok v logu: klient, nástroj, schránka, výsledok, trvanie.
-  // Bez obsahu mailov, adries, predmetov a parametrov (okrem schránky).
+  // Pri list_emails a search_emails aj názvy použitých filtrov a počet nájdených (bez hľadaného textu).
+  // Bez obsahu mailov, adries, predmetov a hodnôt parametrov (okrem schránky).
   const register = server.registerTool.bind(server);
   server.registerTool = (name, def, handler) => register(name, def, async (args, extra) => {
     const started = Date.now();
@@ -72,7 +81,14 @@ export function buildServer(accounts, { client = '?' } = {}) {
         try { code = JSON.parse(result.content[0].text).error; } catch {}
         status = 'CHYBA ' + code;
       }
-      log(`[nástroj] ${client} ${name} schránka=${logSafe(account)} ${logSafe(status)} ${Date.now() - started}ms`);
+      let details = '';
+      if (name === 'list_emails' || name === 'search_emails') {
+        const used = SEARCH_KEYS.filter(k => args?.[k]);
+        if (used.length) details += ` hľadanie=${used.join(',')}`;
+        const total = result?.structuredContent?.total;
+        if (Number.isInteger(total)) details += ` nájdené=${total}`;
+      }
+      log(`[nástroj] ${client} ${name} schránka=${logSafe(account)} ${logSafe(status)} ${Date.now() - started}ms${details}`);
     }
   });
 
@@ -112,11 +128,13 @@ export function buildServer(accounts, { client = '?' } = {}) {
 
   server.registerTool('search_emails', {
     title: 'Hľadať maily',
-    description: 'Vyhľadá maily podľa odosielateľa, príjemcu, predmetu alebo textu (IMAP SEARCH). Výsledok ako list_emails.',
+    description: 'Vyhľadá maily podľa odosielateľa, príjemcu, predmetu alebo textu (IMAP SEARCH). Výsledok ako list_emails. '
+      + 'from, to a subject hľadajú len v hlavičkách a sú rýchle. query prehľadáva aj telo každého mailu: vo veľkej schránke '
+      + 'to môže trvať desiatky sekúnd, preto ho použi, len keď from/to/subject nestačia, a ideálne spolu so since.',
     inputSchema: {
       account,
       mailbox,
-      query: z.string().optional().describe('Hľadaný text v hlavičkách aj tele'),
+      query: z.string().optional().describe('Hľadaný text v hlavičkách aj tele (pomalšie, pozri popis nástroja)'),
       from: z.string().optional(),
       to: z.string().optional(),
       subject: z.string().optional(),
@@ -131,10 +149,17 @@ export function buildServer(accounts, { client = '?' } = {}) {
 
   server.registerTool('get_email', {
     title: 'Prečítať mail',
-    description: 'Celý text mailu, hlavičky, prílohy (názvy a veľkosti), message_id a mail_url. Mail neoznačí ako prečítaný.',
-    inputSchema: { account, id: idT.describe('ID mailu (IMAP UID)'), mailbox, max_chars: z.number().int().min(200).max(200000).default(20000) },
+    description: 'Celý text mailu, hlavičky, prílohy (názvy a veľkosti), message_id a mail_url. Mail neoznačí ako prečítaný. '
+      + 'Zadaj id (v priečinku mailbox) alebo message_id; ak zadáš oboje a mail už v priečinku nie je, nájde ho podľa message_id.',
+    inputSchema: {
+      account,
+      id: idT.optional().describe('ID mailu (IMAP UID), platí v priečinku mailbox'),
+      message_id: messageId.optional(),
+      mailbox,
+      max_chars: z.number().int().min(200).max(200000).default(20000),
+    },
     annotations: READ,
-  }, wrap(({ account: a, id, mailbox: mb, max_chars }) => pick(a).getOne(id, mb, { max_chars })));
+  }, wrap(({ account: a, id, message_id, mailbox: mb, max_chars }) => pick(a).resolveOne({ id, message_id, mailbox: mb }, { max_chars })));
 
   server.registerTool('get_emails', {
     title: 'Prečítať viac mailov',
@@ -180,11 +205,12 @@ export function buildServer(accounts, { client = '?' } = {}) {
   server.registerTool('save_draft', {
     title: 'Uložiť koncept',
     description: 'Uloží koncept do Konceptov (Apple Mail ho ukáže na Macu aj iPhone). NEODOSIELA. '
-      + 'S reply_to_id sa naviaže na pôvodný mail: doplní príjemcu, predmet "Re: …" a vlákno.',
+      + 'S reply_to_id alebo reply_to_message_id sa naviaže na pôvodný mail: doplní príjemcu, predmet "Re: …" a vlákno.',
     inputSchema: {
       account,
       body: z.string().min(1).describe('Text konceptu (bez podpisu, ten sa pridá z konfigurácie)'),
-      reply_to_id: idT.optional().describe('ID mailu, na ktorý odpovedáš'),
+      reply_to_id: idT.optional().describe('ID mailu, na ktorý odpovedáš (platí v priečinku mailbox)'),
+      reply_to_message_id: messageId.optional(),
       mailbox: mailbox.describe('Priečinok pôvodného mailu'),
       reply_all: z.boolean().default(false),
       quote: z.boolean().default(false).describe('Pridať citáciu pôvodného mailu'),
@@ -197,8 +223,8 @@ export function buildServer(accounts, { client = '?' } = {}) {
 
   server.registerTool('send_email', {
     title: 'Odoslať mail',
-    description: 'ODOŠLE mail cez SMTP a uloží kópiu do Odoslaných. Nový mail (to, subject, body) alebo odpoveď (reply_to_id, '
-      + 'voliteľne reply_all). Pri odpovedi sa doplní príjemca, predmet, vlákno a citácia a pôvodný mail sa označí ako zodpovedaný. '
+    description: 'ODOŠLE mail cez SMTP a uloží kópiu do Odoslaných. Nový mail (to, subject, body) alebo odpoveď (reply_to_id '
+      + 'alebo reply_to_message_id, voliteľne reply_all). Pri odpovedi sa doplní príjemca, predmet, vlákno a citácia a pôvodný mail sa označí ako zodpovedaný. '
       + 'Použi len na výslovný pokyn používateľa.',
     inputSchema: {
       account,
@@ -206,7 +232,8 @@ export function buildServer(accounts, { client = '?' } = {}) {
       to: recipients.optional(), cc: recipients.optional(), bcc: recipients.optional(),
       subject: z.string().optional(),
       html: z.string().optional().describe('Voliteľná HTML verzia'),
-      reply_to_id: idT.optional(),
+      reply_to_id: idT.optional().describe('ID mailu, na ktorý odpovedáš (platí v priečinku mailbox)'),
+      reply_to_message_id: messageId.optional(),
       mailbox: mailbox.describe('Priečinok pôvodného mailu pri odpovedi'),
       reply_all: z.boolean().default(false),
       quote: z.boolean().default(true).describe('Pri odpovedi pridať citáciu pôvodného mailu'),
@@ -222,9 +249,13 @@ export function buildServer(accounts, { client = '?' } = {}) {
 
   server.registerTool('forward_email', {
     title: 'Preposlať mail',
-    description: 'ODOŠLE preposlaný mail aj s prílohami pôvodného mailu, s voliteľnou poznámkou navrchu. Len na výslovný pokyn.',
+    description: 'ODOŠLE preposlaný mail aj s prílohami pôvodného mailu, s voliteľnou poznámkou navrchu. Len na výslovný pokyn. '
+      + 'Pôvodný mail zadaj cez id (v priečinku mailbox) alebo message_id.',
     inputSchema: {
-      account, id: idT, mailbox,
+      account,
+      id: idT.optional().describe('ID mailu (IMAP UID), platí v priečinku mailbox'),
+      message_id: messageId.optional(),
+      mailbox,
       to: recipients.min(1), cc: recipients.optional(), bcc: recipients.optional(),
       note: z.string().optional().describe('Text nad preposlanou správou'),
       include_attachments: z.boolean().default(true),

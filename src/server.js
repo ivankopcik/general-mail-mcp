@@ -83,10 +83,15 @@ app.post('/oauth/login',
     res.status(500).type('html').send(messagePage('Chyba', 'Prihlásenie zlyhalo.'));
   }));
 
-const bearer = requireBearerAuth({
+const requireToken = requireBearerAuth({
   verifier: provider,
   resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(new URL(config.mcpUrl)),
 });
+// Odmietnutú požiadavku (401) zapíše do logu aj s dôvodom, aby sa dalo zistiť, prečo sa klient nepripojil.
+const bearer = (req, res, next) => {
+  res.once('finish', () => { if (res.statusCode === 401) provider.logRejectedMcp(req); });
+  requireToken(req, res, next);
+};
 
 // Prílohy prichádzajú ako base64 v JSON (o 4/3 väčšie), plus text mailu a JSON-RPC obal.
 const mcpBodyLimit = Math.ceil(config.maxAttachmentBytes * 4 / 3) + 2 * 1024 * 1024;
