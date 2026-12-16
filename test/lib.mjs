@@ -145,7 +145,7 @@ export function client(base) {
     if (r.status !== 200) return { httpStatus: r.status, text: await r.text() };
     const j = await r.json();
     const res = j.result;
-    return { httpStatus: 200, isError: !!res?.isError, data: res ? JSON.parse(res.content[0].text) : j };
+    return { httpStatus: 200, isError: !!res?.isError, data: res ? JSON.parse(res.content[0].text) : j, content: res?.content };
   }
 
   async function setup(fields) {
@@ -157,4 +157,63 @@ export function client(base) {
   }
 
   return { register, pkce, authorize, login, token, codeFor, exchange, fullLogin, tool, setup };
+}
+
+// ---------- testovacie súbory (prílohy) ----------
+
+// Jednoduchý ZIP (deflate) z { 'cesta': obsah }, na testovacie docx, xlsx, odt …
+export async function makeZip(files) {
+  const zlib = await import('node:zlib');
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    const comp = zlib.deflateRawSync(data);
+    const n = Buffer.from(name, 'utf8');
+    const crc = zlib.crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x800, 6); local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(comp.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(n.length, 26);
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(20, 4); cen.writeUInt16LE(20, 6); cen.writeUInt16LE(0x800, 8); cen.writeUInt16LE(8, 10);
+    cen.writeUInt32LE(crc, 16); cen.writeUInt32LE(comp.length, 20); cen.writeUInt32LE(data.length, 24); cen.writeUInt16LE(n.length, 28);
+    cen.writeUInt32LE(offset, 42);
+    locals.push(local, n, comp);
+    central.push(cen, n);
+    offset += 30 + n.length + comp.length;
+  }
+  const cd = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(Object.keys(files).length, 8); end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+// Minimálne PDF: každá položka poľa je text jednej strany (len ASCII); prázdny reťazec = strana bez textu (ako sken)
+export function makePdf(pages) {
+  const objs = [];
+  const n = pages.length;
+  objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objs[2] = `<< /Type /Pages /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}] /Count ${n} >>`;
+  objs[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+  pages.forEach((text, i) => {
+    const lines = text ? text.split('\n') : [];
+    const stream = lines.length
+      ? `BT /F1 12 Tf 72 720 Td 14 TL ${lines.map(l => `(${l.replace(/([\\()])/g, '\\$1')}) Tj T*`).join(' ')} ET`
+      : '';
+    objs[4 + i * 2] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${5 + i * 2} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`;
+    objs[5 + i * 2] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
+  });
+  let out = '%PDF-1.4\n';
+  const offsets = [];
+  for (let k = 1; k < objs.length; k++) {
+    offsets[k] = out.length;
+    out += `${k} 0 obj\n${objs[k]}\nendobj\n`;
+  }
+  const xref = out.length;
+  out += `xref\n0 ${objs.length}\n0000000000 65535 f \n`;
+  for (let k = 1; k < objs.length; k++) out += `${String(offsets[k]).padStart(10, '0')} 00000 n \n`;
+  out += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
 }

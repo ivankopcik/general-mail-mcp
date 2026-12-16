@@ -10,18 +10,21 @@ import MailComposerModule from 'nodemailer/lib/mail-composer';
 import addressparserModule from 'nodemailer/lib/addressparser';
 import { config } from './config.js';
 import { getPassword } from './secrets.js';
+import { MailError } from './errors.js';
+import { readAttachment } from './attachments.js';
+
+export { MailError };
 
 const MailComposer = MailComposerModule.default || MailComposerModule;
 const addressparser = addressparserModule.default || addressparserModule;
 
 const MAX_SOURCE_BYTES = 6 * 1024 * 1024;
+// get_attachment sťahuje z IMAP len vybranú prílohu. Limity sú kvôli pamäti kontajnera (384 MB).
+const MAX_ATTACHMENT_PART_BYTES = 30 * 1024 * 1024; // veľkosť prílohy v maile (base64)
+const MAX_ATTACHMENT_BYTES = 23 * 1024 * 1024;      // veľkosť prílohy po dekódovaní
 const IDLE_CLOSE_MS = 90 * 1000;
 
 const log = (...a) => { if (config.logLevel !== 'silent') console.log('[mail]', ...a); };
-
-export class MailError extends Error {
-  constructor(message, code = 'mail_error') { super(message); this.code = code; }
-}
 
 // ---------- pomocné funkcie ----------
 
@@ -48,13 +51,41 @@ const addrList = list => (list || []).map(addr).filter(a => a && a.email);
 const fmtName = n => (/[()<>[\]:;@\\,."]/.test(n) ? '"' + n.replace(/(["\\])/g, '\\$1') + '"' : n);
 const fmtAddr = a => (a.name ? `${fmtName(a.name.replace(/[\r\n]+/g, ' '))} <${a.email}>` : a.email);
 
-function hasAttachments(node) {
-  if (!node) return false;
-  const disp = (node.disposition || '').toLowerCase();
-  const fname = node.dispositionParameters?.filename || node.parameters?.name;
-  if (disp === 'attachment') return true;
-  if (fname && !String(node.type || '').startsWith('multipart/') && !String(node.type || '').startsWith('text/')) return true;
-  return (node.childNodes || []).some(hasAttachments);
+// Prílohy podľa štruktúry mailu (IMAP BODYSTRUCTURE): časť s Content-Disposition attachment, alebo s názvom súboru,
+// ak nie je text/plain ani text/html (tie sú inline súčasťou tela). Priložený mail je jedna príloha, do jeho vnútra
+// sa nejde. get_email ich vypíše s poradím index (od 1) a get_attachment podľa toho istého poradia stiahne len vybranú časť.
+function attachmentParts(node, out = []) {
+  if (!node) return out;
+  const type = String(node.type || '').toLowerCase();
+  const disp = String(node.disposition || '').toLowerCase();
+  const filename = node.dispositionParameters?.filename || node.parameters?.name || null;
+  const isAttachment = !type.startsWith('multipart/')
+    && (disp === 'attachment' || (filename && type !== 'text/plain' && type !== 'text/html'));
+  if (isAttachment) {
+    out.push({ part: node.part || '1', filename, contentType: type || 'application/octet-stream', encoding: String(node.encoding || '').toLowerCase(), size: node.size || 0 });
+  } else {
+    for (const child of node.childNodes || []) attachmentParts(child, out);
+  }
+  return out;
+}
+
+// približná veľkosť po dekódovaní (base64: 57 bajtov na riadok so 78 znakmi)
+const decodedSize = a => (a.encoding === 'base64' ? Math.floor(a.size * 57 / 78) : a.size);
+
+const hasAttachments = node => attachmentParts(node).length > 0;
+
+// Prílohy sa čítajú po jednej (aj keď klient volá get_attachment paralelne), aby sa pamäť nenásobila.
+let attachmentQueue = Promise.resolve();
+function oneAttachmentAtATime(fn) {
+  const run = attachmentQueue.then(fn);
+  attachmentQueue = run.catch(() => {});
+  return run;
+}
+
+async function streamToBuffer(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return Buffer.concat(chunks);
 }
 
 // IMAP UID je kladné celé číslo. Reťazce prijímame len ako čisté číslice ("1e1" ani "0x10" nie).
@@ -468,9 +499,8 @@ export class Account {
           list_unsubscribe: listUnsubscribe(h),
           body,
           body_truncated: bodyTruncated || truncatedSource,
-          attachments: (parsed.attachments || [])
-            .filter(a => a.contentDisposition === 'attachment' || a.filename)
-            .map(a => ({ filename: a.filename || null, content_type: a.contentType, size: a.size })),
+          attachments: attachmentParts(meta.bodyStructure)
+            .map((a, i) => ({ index: i + 1, filename: a.filename, content_type: a.contentType, size: decodedSize(a) })),
         };
         if (withContent) Object.defineProperty(item, '_parsed', { value: parsed, enumerable: false });
         out.push(item);
@@ -479,13 +509,15 @@ export class Account {
     });
   }
 
+  notFound(id, mailbox) {
+    return new MailError(`[${this.id}] Mail ${id} v priečinku ${mailbox} neexistuje. ID platí len v priečinku, v ktorom si mail našiel `
+      + '(pole mailbox vo výsledku), a po presune (napr. archivácii) sa zmení. Zadaj správny mailbox, alebo mail nájdi podľa '
+      + 'message_id (pri odpovedi reply_to_message_id), to sa presunom nemení.', 'not_found');
+  }
+
   async getOne(id, mailbox, opts = {}) {
     const [m] = await this.getEmails({ ids: [id], mailbox, ...opts });
-    if (!m || m.error) {
-      throw new MailError(`[${this.id}] Mail ${id} v priečinku ${mailbox} neexistuje. ID platí len v priečinku, v ktorom si mail našiel `
-        + '(pole mailbox vo výsledku), a po presune (napr. archivácii) sa zmení. Zadaj správny mailbox, alebo mail nájdi podľa '
-        + 'message_id (pri odpovedi reply_to_message_id), to sa presunom nemení.', 'not_found');
-    }
+    if (!m || m.error) throw this.notFound(id, mailbox);
     return m;
   }
 
@@ -533,6 +565,72 @@ export class Account {
     }
     const loc = await this.locateByMessageId(message_id, mailbox);
     return this.getOne(loc.id, loc.mailbox, opts);
+  }
+
+  // Obsah jednej prílohy: text z dokumentu (po častiach cez offset) alebo zmenšený obrázok. Len čítanie (EXAMINE,
+  // BODY.PEEK). Z IMAP sa stiahne len vybraná príloha, nie celý mail. Prílohu určí index (poradie z get_email, od 1)
+  // alebo filename; mail s jedinou prílohou netreba určovať. Mail sa nájde ako pri get_email (id alebo message_id).
+  async getAttachment(args) {
+    return oneAttachmentAtATime(() => this.readOneAttachment(args));
+  }
+
+  async readOneAttachment({ id, message_id, mailbox = 'INBOX', index, filename, offset = 0, max_chars = 30000 }) {
+    const hasId = id !== undefined && id !== null && id !== '';
+    if (!hasId && !message_id) throw new MailError('Zadaj id mailu alebo message_id.', 'invalid_argument');
+    let loc;
+    if (hasId) {
+      const uid = parseUid(id);
+      if (!uid) throw new MailError(`Neplatné id mailu "${String(id).slice(0, 50)}".`, 'invalid_argument');
+      loc = { id: uid, mailbox };
+    } else loc = await this.locateByMessageId(message_id, mailbox);
+    const select = { index, filename };
+    let got = await this.downloadAttachment(loc, select);
+    if (!got && hasId && message_id) { // mail sa medzitým presunul
+      loc = await this.locateByMessageId(message_id, mailbox);
+      got = await this.downloadAttachment(loc, select);
+    }
+    if (!got) throw this.notFound(loc.id, loc.mailbox);
+
+    const attachment = { index: got.index, filename: got.file.filename, content_type: got.file.contentType, size: got.file.content.length };
+    const read = await readAttachment(got.file, { offset, max_chars }); // obsah prílohy sa tu presunie do vlákna
+    return { account: this.id, id: loc.id, mailbox: loc.mailbox, message_id: got.messageId, attachment, ...read };
+  }
+
+  // Stiahne jednu prílohu mailu. Vráti null, ak mail v priečinku nie je.
+  async downloadAttachment({ id, mailbox }, { index, filename }) {
+    return this.withMailbox(mailbox, { readOnly: true }, async c => {
+      const m = await c.fetchOne(String(id), { uid: true, envelope: true, bodyStructure: true }, { uid: true });
+      if (!m) return null;
+      const list = attachmentParts(m.bodyStructure);
+      const names = () => list.map((a, k) => `${k + 1}: ${a.filename || '(bez názvu)'}`).join(', ');
+      if (!list.length) throw new MailError(`[${this.id}] Mail ${id} nemá prílohy.`, 'not_found');
+      let i;
+      if (index !== undefined && index !== null) {
+        i = Number(index) - 1;
+        if (!Number.isInteger(i) || i < 0 || i >= list.length) {
+          throw new MailError(`[${this.id}] Mail ${id} má ${list.length} príloh, index musí byť 1 až ${list.length} (${names()}).`, 'not_found');
+        }
+      } else if (filename) {
+        const want = String(filename).trim().toLowerCase();
+        const hits = list.map((a, k) => ((a.filename || '').toLowerCase() === want ? k : -1)).filter(k => k >= 0);
+        if (!hits.length) throw new MailError(`[${this.id}] Príloha s takým názvom v maile ${id} nie je. Prílohy: ${names()}.`, 'not_found');
+        if (hits.length > 1) throw new MailError(`Príloh s týmto názvom je viac, zadaj index (${names()}).`, 'invalid_argument');
+        i = hits[0];
+      } else if (list.length === 1) i = 0;
+      else throw new MailError(`Mail má ${list.length} príloh, zadaj index: ${names()}.`, 'invalid_argument');
+
+      const a = list[i];
+      const tooLarge = () => new MailError(`Príloha má viac ako ${Math.round(MAX_ATTACHMENT_BYTES / 1048576)} MB, na prečítanie je priveľká.`, 'too_large');
+      if (a.size > MAX_ATTACHMENT_PART_BYTES) throw tooLarge();
+      const dl = await c.download(String(id), a.part, { uid: true, decodeText: false, maxBytes: MAX_ATTACHMENT_BYTES + 1, chunkSize: 1024 * 1024 });
+      if (!dl?.content) throw new MailError(`[${this.id}] Prílohu ${i + 1} sa nepodarilo stiahnuť.`, 'not_found');
+      const content = await streamToBuffer(dl.content);
+      if (content.length > MAX_ATTACHMENT_BYTES) throw tooLarge();
+      return {
+        index: i + 1, messageId: m.envelope?.messageId || null,
+        file: { content, filename: a.filename, contentType: a.contentType, charset: dl.meta?.charset || null },
+      };
+    });
   }
 
   // ----- zmeny (bez trvalého mazania) -----

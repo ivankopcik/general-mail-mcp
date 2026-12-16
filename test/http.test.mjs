@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
-import { REPO, GM, LOGIN_PASSWORD, check, section, finish, client } from './lib.mjs';
+import { REPO, GM, LOGIN_PASSWORD, check, section, finish, client, makeZip, makePdf } from './lib.mjs';
 
 const BASE = process.env.BASE;
 const { register, pkce, authorize, login, token, codeFor, exchange, fullLogin, tool } = client(BASE);
@@ -192,6 +192,213 @@ await section('[12] message_id: mail sa nájde aj po presune; odpoveď a preposl
   // hľadanie podľa textu: do logu ide len názov filtra a počet, nie hľadaný text (overuje run.mjs)
   const q = await tool(AT, 'search_emails', { query: 'TajnyHladanyText', since: '2020-01-01' });
   check('search_emails podľa textu', !q.isError && q.data.total === 0, JSON.stringify(q.data).slice(0, 200));
+});
+
+await section('[13] prílohy: get_attachment číta PDF, Word, Excel, text, obrázky; mail ostane neprečítaný', async () => {
+  const sharp = (await import('sharp')).default;
+  const rels = target => '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="${target}"/></Relationships>`;
+  const docx = await makeZip({
+    '_rels/.rels': rels('word/document.xml'),
+    'word/document.xml': '<?xml version="1.0"?><w:document xmlns:w="w" xmlns:mc="mc"><w:body>'
+      + '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Zápisnica zo zasadnutia č. 7</w:t></w:r></w:p>'
+      + '<w:p><w:r><w:t xml:space="preserve">Hlasovanie: </w:t><w:tab/><w:t>za 12 &amp; proti 3</w:t></w:r></w:p>'
+      + '<w:tbl><w:tr><w:tc><w:tcPr/><w:p><w:r><w:t>Bod</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Výsledok</w:t></w:r></w:p></w:tc></w:tr>'
+      + '<w:tr><w:tc><w:p><w:r><w:t>Rozpočet</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>schválený</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+      + '<w:p><w:r><mc:AlternateContent><mc:Choice><w:t>TextovePole</w:t></mc:Choice><mc:Fallback><w:t>TextovePole</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>'
+      + '<w:p><w:r><w:delText>VymazanyText</w:delText><w:t>Koniec zápisnice</w:t></w:r></w:p></w:body></w:document>',
+  });
+  const xlsx = await makeZip({
+    '_rels/.rels': rels('xl/workbook.xml'),
+    'xl/workbook.xml': '<?xml version="1.0"?><workbook xmlns:r="r"><sheets><sheet name="Rozpočet" sheetId="1" r:id="rId1"/>'
+      + '<sheet name="Poznámky" sheetId="2" state="hidden" r:id="rId2"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<?xml version="1.0"?><Relationships>'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+      + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/>'
+      + '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+      + '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+    'xl/sharedStrings.xml': '<?xml version="1.0"?><sst><si><t>Položka</t></si><si><t>Suma</t></si><si><r><t>Oprava </t></r><r><t>cesty</t></r></si><si><t>Dátum</t></si></sst>',
+    'xl/styles.xml': '<?xml version="1.0"?><styleSheet><numFmts><numFmt numFmtId="164" formatCode="d\\.m\\.yyyy"/></numFmts>'
+      + '<cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/></cellXfs></styleSheet>',
+    'xl/worksheets/sheet1.xml': '<?xml version="1.0"?><worksheet><sheetData>'
+      + '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>3</v></c></row>'
+      + '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>1500.5</v></c><c r="C2" s="1"><v>46096</v></c></row>'
+      + '<row r="3"><c r="A3" t="inlineStr"><is><t>Spolu</t></is></c><c r="B3"><f>SUM(B2)</f><v>1500.5</v></c><c r="D3" s="2"><v>46097</v></c></row>'
+      + '<row r="4"/><row r="5"><c r="A5" t="b"><v>1</v></c><c r="C5" t="str"><v>vzorec &amp; text</v></c></row>'
+      + '</sheetData></worksheet>',
+    'xl/worksheets/sheet2.xml': '<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Skrytá poznámka</t></is></c></row></sheetData></worksheet>',
+  });
+  const pptx = await makeZip({
+    '_rels/.rels': rels('ppt/presentation.xml'),
+    'ppt/presentation.xml': '<?xml version="1.0"?><p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/></p:sldIdLst></p:presentation>',
+    'ppt/_rels/presentation.xml.rels': '<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="x/slide" Target="slides/slide2.xml"/><Relationship Id="rId2" Type="x/slide" Target="slides/slide1.xml"/></Relationships>',
+    'ppt/slides/slide1.xml': '<p:sld><a:p><a:r><a:t>Prvá snímka</a:t></a:r></a:p></p:sld>',
+    'ppt/slides/slide2.xml': '<p:sld><a:p><a:r><a:t>Druhá snímka</a:t></a:r></a:p></p:sld>',
+  });
+  const odf = (mime, body) => makeZip({ mimetype: mime, 'content.xml': `<?xml version="1.0"?><office:document-content><office:body>${body}</office:body></office:document-content>` });
+  const odt = await odf('application/vnd.oasis.opendocument.text',
+    '<office:text><text:h>Uznesenie</text:h><text:p>Mesto<text:s text:c="2"/>Trnava<text:tab/>schvaľuje</text:p>'
+    + '<office:annotation><text:p>KomentarSkryty</text:p></office:annotation>'
+    + '<table:table table:name="T1"><table:table-row><table:table-cell><text:p>a1</text:p></table:table-cell><table:table-cell><text:p>b1</text:p></table:table-cell></table:table-row></table:table></office:text>');
+  const ods = await odf('application/vnd.oasis.opendocument.spreadsheet',
+    '<office:spreadsheet><table:table table:name="Hárok1"><table:table-row><table:table-cell><text:p>Meno</text:p></table:table-cell><table:table-cell/>'
+    + '<table:table-cell><text:p>Ulica</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1000"/></table:table-row></table:table></office:spreadsheet>');
+  // 60 MB medzier sa zbalí na pár desiatok kB: rozbalenie sa musí zastaviť na limite
+  const bomb = await makeZip({ '_rels/.rels': rels('word/document.xml'), 'word/document.xml': Buffer.alloc(60 * 1024 * 1024, 0x20) });
+  // CSV v kódovaní windows-1250 bez uvedenej znakovej sady: "Žiadosť o opravu cesty; ľavý pruh"
+  const cp1250 = Buffer.from([0x8e, ...Buffer.from('iados'), 0x9d, ...Buffer.from(' o opravu cesty; '), 0xbe, ...Buffer.from('av'), 0xfd, ...Buffer.from(' pruh\n')]);
+  const longText = Array.from({ length: 1000 }, (_, i) => `Riadok ${String(i).padStart(4, '0')} ${'x'.repeat(38)}`).join('\n');
+  const photo = await sharp({ create: { width: 3000, height: 2000, channels: 3, background: { r: 200, g: 120, b: 40 } } }).jpeg().toBuffer();
+  const png = await sharp({ create: { width: 200, height: 100, channels: 4, background: { r: 0, g: 0, b: 255, alpha: 0.5 } } }).png().toBuffer();
+  const stream = nodemailer.createTransport({ streamTransport: true, buffer: true });
+  const inner = (await stream.sendMail({ from: 'vnoreny@test.local', to: GM.user, subject: 'Vnorený mail', text: 'Text vnoreného mailu' })).message;
+
+  const attachments = [
+    { filename: 'sprava.pdf', content: makePdf(['Uznesenie mestskeho zastupitelstva c. 123/2026', 'Druha strana: rozpocet 45000 EUR']), contentType: 'application/octet-stream' },
+    { filename: 'zapisnica.docx', content: docx },
+    { filename: 'rozpocet.xlsx', content: xlsx },
+    { filename: 'poznamky.csv', content: cp1250, contentType: 'text/csv' },
+    { filename: 'foto.jpg', content: photo },
+    { filename: 'schema.png', content: png },
+    { filename: 'stary.doc', content: Buffer.concat([Buffer.from('d0cf11e0a1b11ae1', 'hex'), crypto.randomBytes(500)]) },
+    { filename: 'archiv.zip', content: await makeZip({ 'a.txt': 'x' }) },
+    { filename: 'dlhy.txt', content: Buffer.from(longText) },
+    { filename: 'sken.pdf', content: makePdf(['', '']) },
+    // ako príloha (pri inline ho mailparser vloží do textu mailu, ten už get_email vráti)
+    { filename: 'priloha.eml', content: inner, contentType: 'message/rfc822', contentDisposition: 'attachment' },
+    { filename: 'stranka.html', content: '<html><head><style>p{color:red}</style></head><body><h1>Nadpis stránky</h1><p>Odsek <b>tučne</b></p><script>alert(1)</script></body></html>', contentType: 'text/html' },
+    { filename: 'bomba.docx', content: bomb },
+    { filename: 'prezentacia.pptx', content: pptx },
+    { filename: 'dokument.odt', content: odt },
+    { filename: 'tabulka.ods', content: ods },
+    { filename: 'poskodene.pdf', content: Buffer.from('%PDF-1.4\nnic tu nie je') },
+    { filename: 'logo.svg', content: '<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///etc/passwd"/><text>Logo mesta</text></svg>', contentType: 'image/svg+xml' },
+    { filename: 'Uznesenie č. 5 – návrh mestského zastupiteľstva k rozpočtu na rok 2027.txt', content: 'Text uznesenia' },
+  ];
+  const raw = (await stream.sendMail({ from: 'mesto@test.local', to: GM.user, subject: 'Prílohy na čítanie', text: 'V prílohe dokumenty.', attachments })).message;
+  const single = (await stream.sendMail({ from: 'mesto@test.local', to: GM.user, subject: 'Jedna príloha', text: 'x',
+    attachments: [{ filename: 'jedina.txt', content: 'Jediná príloha v maile' }] })).message;
+  await imap(async c => { await c.append('INBOX', raw); await c.append('INBOX', single); });
+
+  const found = await tool(AT, 'search_emails', { subject: 'Prílohy na čítanie' });
+  const m = found.data?.emails?.[0];
+  const mail = await tool(AT, 'get_email', { id: m?.id });
+  const list = mail.data?.attachments || [];
+  check('get_email vypíše prílohy s poradím index', list.length === attachments.length && list.every((a, i) => a.index === i + 1 && a.filename === attachments[i].filename),
+    JSON.stringify(list).slice(0, 300));
+  const att = (filename, extra = {}) => tool(AT, 'get_attachment', { id: m.id, index: list.findIndex(a => a.filename === filename) + 1, ...extra });
+
+  const pdf = await att('sprava.pdf');
+  check('PDF (aj ako application/octet-stream): text oboch strán', !pdf.isError && pdf.data.format === 'pdf' && pdf.data.pages === 2
+    && /Uznesenie mestskeho zastupitelstva c\. 123\/2026/.test(pdf.data.text) && /strana 2 —\nDruha strana: rozpocet 45000 EUR/.test(pdf.data.text)
+    && pdf.data.next_offset === null, JSON.stringify(pdf.data).slice(0, 400));
+  check('  odpoveď obsahuje prílohu aj mail', pdf.data?.attachment?.filename === 'sprava.pdf' && pdf.data?.id === m.id && pdf.data?.message_id === m.message_id);
+
+  const w = await att('zapisnica.docx');
+  const wt = w.data?.text || '';
+  check('Word: odseky, tabulátor, tabuľka', !w.isError && w.data.format === 'docx' && wt.startsWith('Zápisnica zo zasadnutia č. 7\nHlasovanie: \tza 12 & proti 3\n')
+    && wt.includes('Bod | Výsledok\nRozpočet | schválený'), JSON.stringify(w.data).slice(0, 500));
+  check('  textové pole raz, vymazaný text nie', wt.split('TextovePole').length === 2 && !wt.includes('VymazanyText') && wt.endsWith('Koniec zápisnice'), wt);
+
+  const x = await att('rozpocet.xlsx');
+  const xt = x.data?.text || '';
+  check('Excel: hárky, zdieľaný text, čísla, dátumy, prázdne stĺpce', !x.isError && x.data.format === 'xlsx'
+    && xt.includes('# Hárok: Rozpočet\nPoložka\tSuma\tDátum\nOprava cesty\t1500.5\t2026-03-15\nSpolu\t1500.5\t\t2026-03-16\nTRUE\t\tvzorec & text')
+    && xt.includes('# Hárok: Poznámky (skrytý)\nSkrytá poznámka'), xt);
+
+  const csv = await att('poznamky.csv');
+  check('CSV v kódovaní windows-1250 sa prečíta so slovenskými znakmi', !csv.isError && csv.data.format === 'text' && csv.data.text === 'Žiadosť o opravu cesty; ľavý pruh', JSON.stringify(csv.data));
+
+  const jpg = await att('foto.jpg');
+  const img = jpg.content?.find(c => c.type === 'image');
+  const imgMeta = img ? await sharp(Buffer.from(img.data, 'base64')).metadata() : {};
+  check('veľká fotka príde ako zmenšený JPEG obrázok', !jpg.isError && img?.mimeType === 'image/jpeg' && imgMeta.width === 1568 && imgMeta.height === 1045
+    && jpg.data.format === 'obrázok' && jpg.data.original?.width === 3000 && !('image' in jpg.data), JSON.stringify(jpg.data));
+  const pngR = await att('schema.png');
+  const pngImg = pngR.content?.find(c => c.type === 'image');
+  check('malé PNG ostane PNG v pôvodnej veľkosti', !pngR.isError && pngImg?.mimeType === 'image/png' && pngR.data.width === 200, JSON.stringify(pngR.data));
+
+  const doc = await att('stary.doc');
+  check('starý .doc -> unsupported s vysvetlením', doc.isError && doc.data.error === 'unsupported' && /\.doc/.test(doc.data.message), JSON.stringify(doc.data));
+  const zip = await att('archiv.zip');
+  check('ZIP archív -> unsupported', zip.isError && zip.data.error === 'unsupported', JSON.stringify(zip.data));
+
+  let joined = '';
+  let next = 0;
+  let calls = 0;
+  while (next !== null && calls < 10) {
+    const part = await att('dlhy.txt', { offset: next, max_chars: 20000 });
+    if (part.isError) break;
+    joined += part.data.text;
+    next = part.data.next_offset;
+    calls++;
+  }
+  check('dlhý text po častiach (offset, next_offset) dá celý text', joined === longText && calls === 3, `${calls} ${joined.length}/${longText.length}`);
+  const past = await att('dlhy.txt', { offset: 999999 });
+  check('  offset za koncom -> invalid_argument', past.isError && past.data.error === 'invalid_argument', JSON.stringify(past.data));
+
+  const scan = await att('sken.pdf');
+  check('PDF bez textu (sken) -> no_text s vysvetlením', scan.isError && scan.data.error === 'no_text' && /sken/.test(scan.data.message), JSON.stringify(scan.data));
+  const eml = await att('priloha.eml');
+  check('priložený mail: hlavička aj text', !eml.isError && eml.data.format === 'mail' && /Predmet: Vnorený mail/.test(eml.data.text)
+    && /Od: vnoreny@test\.local/.test(eml.data.text) && eml.data.text.includes('Text vnoreného mailu'), JSON.stringify(eml.data).slice(0, 300));
+  const html = await att('stranka.html');
+  check('HTML: text bez značiek, skriptov a štýlov', !html.isError && html.data.format === 'html' && html.data.text.includes('Nadpis stránky')
+    && html.data.text.includes('Odsek tučne') && !/alert|color:red|</.test(html.data.text), JSON.stringify(html.data));
+  const bombR = await att('bomba.docx');
+  check('"zip bomba" -> too_large, server beží ďalej', bombR.isError && bombR.data.error === 'too_large', JSON.stringify(bombR.data));
+  const ppt = await att('prezentacia.pptx');
+  check('PowerPoint: snímky v poradí prezentácie', !ppt.isError && ppt.data.text === '# Snímka 1\nPrvá snímka\n\n# Snímka 2\nDruhá snímka', JSON.stringify(ppt.data));
+  const odtR = await att('dokument.odt');
+  check('OpenDocument text: odseky, medzery, tabuľka, bez komentárov', !odtR.isError && odtR.data.format === 'odt'
+    && odtR.data.text === 'Uznesenie\nMesto  Trnava\tschvaľuje\na1 | b1', JSON.stringify(odtR.data));
+  const odsR = await att('tabulka.ods');
+  check('OpenDocument tabuľka: hárok a bunky', !odsR.isError && odsR.data.format === 'ods' && odsR.data.text === '# Hárok: Hárok1\nMeno\t\tUlica', JSON.stringify(odsR.data));
+  const svg = await att('logo.svg');
+  check('SVG sa číta ako text (nejde do knižnice na obrázky)', !svg.isError && svg.data.format === 'text' && svg.data.text.includes('Logo mesta')
+    && !svg.content?.some(c => c.type === 'image'), JSON.stringify(svg.data).slice(0, 200));
+  const bad = await att('poskodene.pdf');
+  check('poškodené PDF -> invalid_file', bad.isError && bad.data.error === 'invalid_file', JSON.stringify(bad.data));
+
+  const parallel = await Promise.all(['sprava.pdf', 'zapisnica.docx', 'rozpocet.xlsx', 'foto.jpg'].map(f => att(f)));
+  check('štyri prílohy naraz (paralelné volania sa spracujú postupne)', parallel.every(r => !r.isError)
+    && parallel.map(r => r.data.format).join(',') === 'pdf,docx,xlsx,obrázok', JSON.stringify(parallel.map(r => r.data?.format || r.data)));
+
+  const byName = await tool(AT, 'get_attachment', { id: m.id, filename: 'ZAPISNICA.DOCX' });
+  check('výber podľa názvu (bez ohľadu na veľké písmená)', !byName.isError && byName.data.attachment.index === 2, JSON.stringify(byName.data).slice(0, 200));
+  const noName = await tool(AT, 'get_attachment', { id: m.id, filename: 'neexistuje.pdf' });
+  check('  neexistujúci názov -> not_found so zoznamom príloh', noName.isError && noName.data.error === 'not_found' && /sprava\.pdf/.test(noName.data.message), JSON.stringify(noName.data).slice(0, 200));
+  const badIndex = await tool(AT, 'get_attachment', { id: m.id, index: 99 });
+  check('  index mimo rozsahu -> not_found', badIndex.isError && badIndex.data.error === 'not_found', JSON.stringify(badIndex.data).slice(0, 200));
+  const noIndex = await tool(AT, 'get_attachment', { id: m.id });
+  check('  viac príloh bez index -> invalid_argument', noIndex.isError && noIndex.data.error === 'invalid_argument', JSON.stringify(noIndex.data).slice(0, 200));
+  const sk = await tool(AT, 'get_attachment', { id: m.id, filename: 'uznesenie č. 5 – návrh mestského zastupiteľstva k rozpočtu na rok 2027.txt' });
+  check('dlhý slovenský názov prílohy (RFC 2231) sa vypíše aj vyhľadá', !sk.isError && sk.data.text === 'Text uznesenia'
+    && list.at(-1)?.filename === attachments.at(-1).filename, JSON.stringify(sk.data).slice(0, 300));
+  const byMid = await tool(AT, 'get_attachment', { message_id: m.message_id, index: 1 });
+  check('mail podľa message_id', !byMid.isError && byMid.data.format === 'pdf', JSON.stringify(byMid.data).slice(0, 200));
+
+  const one = (await tool(AT, 'search_emails', { subject: 'Jedna príloha' })).data?.emails?.[0];
+  const oneR = await tool(AT, 'get_attachment', { id: one?.id });
+  check('jediná príloha netreba index', !oneR.isError && oneR.data.text === 'Jediná príloha v maile', JSON.stringify(oneR.data));
+  const plain = (await tool(AT, 'search_emails', { subject: 'Na archiváciu' })).data?.emails?.[0]
+    || (await tool(AT, 'list_emails', { limit: 50 })).data.emails.find(e => !e.has_attachments);
+  const none = await tool(AT, 'get_attachment', { message_id: plain?.message_id });
+  check('mail bez príloh -> not_found', none.isError && none.data.error === 'not_found', JSON.stringify(none.data));
+
+  // príloha nad limit sa ani nestiahne
+  const huge = (await stream.sendMail({ from: 'mesto@test.local', to: GM.user, subject: 'Obrovska priloha', text: 'x',
+    attachments: [{ filename: 'velke.pdf', content: crypto.randomBytes(24 * 1024 * 1024) }] })).message;
+  await imap(c => c.append('INBOX', huge));
+  const hm = (await tool(AT, 'search_emails', { subject: 'Obrovska priloha' })).data?.emails?.[0];
+  const hr = await tool(AT, 'get_attachment', { id: hm?.id });
+  check('príloha nad 23 MB -> too_large', hr.isError && hr.data.error === 'too_large', JSON.stringify(hr.data));
+
+  const seen = await imap(async c => {
+    await c.mailboxOpen('INBOX', { readOnly: true });
+    return (await c.fetchOne(String(m.id), { flags: true }, { uid: true }))?.flags?.has('\\Seen');
+  });
+  check('mail po čítaní príloh ostal neprečítaný', seen === false);
 });
 
 await section('[9] revoke-all zruší tokeny aj zapamätané zariadenia; /revoke nevráti zrušené tokeny', async () => {
