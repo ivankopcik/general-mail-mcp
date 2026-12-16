@@ -50,7 +50,7 @@ Testy (`test/`): `npm test` spustí GreenMail v Dockeri (127.0.0.1:3143 IMAP, :3
 
 ## Stav (december 2026)
 
-- 2. 12. 2026 prepnuté na nasadenie cez git; beží `main` s opravami z code review. Záloha pôvodného nasadenia (bundle): `/docker/fbc-mail-mcp/docker-compose.yml.bak-bundle-20261202102615` a `/home/node/app.old-20261202102620` vo volume, po overení sa dajú zmazať.
+- 2. 12. 2026 prepnuté na nasadenie cez git. Zálohy pôvodného nasadenia a compose z 2. 12. a testovacie registrácie klientov boli 16. 12. zmazané.
 - Heslá k schránkam sú zadané, Websupport (Dovecot) po prihlásení ohlasuje UIDPLUS aj MOVE. Hodinová naplánovaná úloha Claude (starý token bez výberu, vidí obe schránky) beží cez tento konektor okolo xx:03 a archivuje vo `fbc`.
 - Druhý účet `trnava` (poslanecká schránka na mestskom serveri: Courier-IMAP bez MOVE a SPECIAL-USE, s UIDPLUS; Postfix 587 so STARTTLS). Priečinky nastavené ručne: sent `INBOX.Sent Messages`, archive `INBOX.Archive`. Pripája sa k nemu ChatGPT, len k tejto schránke. Hľadanie podľa textu (`query`) je na ňom pomalé (desiatky sekúnd), preto `query` bez `since` hľadá len v poslednom roku.
 - Podpis pre `trnava` zatiaľ nie je nastavený (čaká sa na Ivana).
