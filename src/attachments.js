@@ -411,6 +411,7 @@ function extractInWorker(kind, buf, opts) {
     const data = own ? new Uint8Array(buf.buffer) : new Uint8Array(buf);
     const w = new Worker(WORKER_URL, {
       workerData: { kind, data, opts }, transferList: [data.buffer],
+      execArgv: [], // nededí prepínače hlavného procesu (napr. --input-type pri node -e by vlákno nespustil)
       resourceLimits: { maxOldGenerationSizeMb: WORKER_HEAP_MB, maxYoungGenerationSizeMb: 16 },
     });
     let done = false;
