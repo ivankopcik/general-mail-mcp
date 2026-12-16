@@ -191,7 +191,22 @@ await section('[12] message_id: mail sa nájde aj po presune; odpoveď a preposl
 
   // hľadanie podľa textu: do logu ide len názov filtra a počet, nie hľadaný text (overuje run.mjs)
   const q = await tool(AT, 'search_emails', { query: 'TajnyHladanyText', since: '2020-01-01' });
-  check('search_emails podľa textu', !q.isError && q.data.total === 0, JSON.stringify(q.data).slice(0, 200));
+  check('search_emails podľa textu', !q.isError && q.data.total === 0 && !('searched_since' in q.data), JSON.stringify(q.data).slice(0, 200));
+
+  // text bez since hľadá len v mailoch z posledného roka (pomalé hľadanie vo veľkej schránke)
+  const oldDate = new Date(Date.now() - 2 * 365 * 86400 * 1000);
+  await imap(c => c.append('INBOX', 'From: stary@test.local\r\nTo: ivan@test.local\r\nSubject: Stary mail\r\nMessage-ID: <stary-mail@test.local>\r\n\r\nSlovoZMinulosti v tele', [], oldDate));
+  await imap(c => c.append('INBOX', 'From: novy@test.local\r\nTo: ivan@test.local\r\nSubject: Novy mail\r\nMessage-ID: <novy-mail@test.local>\r\n\r\nSlovoZMinulosti aj teraz', []));
+  const yearAgo = new Date(Date.now() - 365 * 86400 * 1000).toISOString().slice(0, 10);
+  const recent = await tool(AT, 'search_emails', { query: 'SlovoZMinulosti' });
+  check('query bez since: len posledný rok, výsledok to uvedie', !recent.isError && recent.data.total === 1 && recent.data.emails[0].subject === 'Novy mail'
+    && recent.data.searched_since === yearAgo && /since/.test(recent.data.note), JSON.stringify(recent.data).slice(0, 300));
+  const all = await tool(AT, 'search_emails', { query: 'SlovoZMinulosti', since: '2000-01-01' });
+  check('  so since nájde aj starší mail', !all.isError && all.data.total === 2 && !('searched_since' in all.data), JSON.stringify(all.data).slice(0, 200));
+  const byFrom = await tool(AT, 'search_emails', { from: 'stary@test.local' });
+  check('  from/subject bez since hľadajú v celej schránke', !byFrom.isError && byFrom.data.total === 1 && !('searched_since' in byFrom.data), JSON.stringify(byFrom.data).slice(0, 200));
+  const before = await tool(AT, 'search_emails', { query: 'SlovoZMinulosti', before: yearAgo });
+  check('  s before nehľadá len posledný rok', !before.isError && before.data.total === 1 && before.data.emails[0].subject === 'Stary mail', JSON.stringify(before.data).slice(0, 200));
 });
 
 await section('[13] prílohy: get_attachment číta PDF, Word, Excel, text, obrázky; mail ostane neprečítaný', async () => {
@@ -249,6 +264,11 @@ await section('[13] prílohy: get_attachment číta PDF, Word, Excel, text, obr�
   const cp1250 = Buffer.from([0x8e, ...Buffer.from('iados'), 0x9d, ...Buffer.from(' o opravu cesty; '), 0xbe, ...Buffer.from('av'), 0xfd, ...Buffer.from(' pruh\n')]);
   const longText = Array.from({ length: 1000 }, (_, i) => `Riadok ${String(i).padStart(4, '0')} ${'x'.repeat(38)}`).join('\n');
   const photo = await sharp({ create: { width: 3000, height: 2000, channels: 3, background: { r: 200, g: 120, b: 40 } } }).jpeg().toBuffer();
+  // naskenované strany: obrázok A4 v 150 DPI, nepárne modré, párne červené (podľa farby sa overí poradie strán)
+  const scanPage = async (i, extra = {}) => ({ width: 1240, height: 1754, ...extra,
+    jpeg: await sharp({ create: { width: 1240, height: 1754, channels: 3, background: i % 2 ? { r: 20, g: 40, b: 160 } : { r: 180, g: 30, b: 30 } } }).jpeg().toBuffer() });
+  const scan = makePdf(await Promise.all([1, 2, 3, 4, 5].map(i => scanPage(i))));
+  const mixed = makePdf(['Sprievodny list k zmluve o dielo c. 2026/15', await scanPage(2, { rotate: 90 })]);
   const png = await sharp({ create: { width: 200, height: 100, channels: 4, background: { r: 0, g: 0, b: 255, alpha: 0.5 } } }).png().toBuffer();
   const stream = nodemailer.createTransport({ streamTransport: true, buffer: true });
   const inner = (await stream.sendMail({ from: 'vnoreny@test.local', to: GM.user, subject: 'Vnorený mail', text: 'Text vnoreného mailu' })).message;
@@ -263,7 +283,8 @@ await section('[13] prílohy: get_attachment číta PDF, Word, Excel, text, obr�
     { filename: 'stary.doc', content: Buffer.concat([Buffer.from('d0cf11e0a1b11ae1', 'hex'), crypto.randomBytes(500)]) },
     { filename: 'archiv.zip', content: await makeZip({ 'a.txt': 'x' }) },
     { filename: 'dlhy.txt', content: Buffer.from(longText) },
-    { filename: 'sken.pdf', content: makePdf(['', '']) },
+    { filename: 'sken.pdf', content: scan },
+    { filename: 'zmiesane.pdf', content: mixed },
     // ako príloha (pri inline ho mailparser vloží do textu mailu, ten už get_email vráti)
     { filename: 'priloha.eml', content: inner, contentType: 'message/rfc822', contentDisposition: 'attachment' },
     { filename: 'stranka.html', content: '<html><head><style>p{color:red}</style></head><body><h1>Nadpis stránky</h1><p>Odsek <b>tučne</b></p><script>alert(1)</script></body></html>', contentType: 'text/html' },
@@ -337,8 +358,34 @@ await section('[13] prílohy: get_attachment číta PDF, Word, Excel, text, obr�
   const past = await att('dlhy.txt', { offset: 999999 });
   check('  offset za koncom -> invalid_argument', past.isError && past.data.error === 'invalid_argument', JSON.stringify(past.data));
 
-  const scan = await att('sken.pdf');
-  check('PDF bez textu (sken) -> no_text s vysvetlením', scan.isError && scan.data.error === 'no_text' && /sken/.test(scan.data.message), JSON.stringify(scan.data));
+  // naskenované PDF: strany ako obrázky, po 3
+  const color = async c => { const st = await sharp(Buffer.from(c.data, 'base64')).stats(); return st.channels[0].mean > st.channels[2].mean ? 'červená' : 'modrá'; };
+  const imgs = r => (r.content || []).filter(c => c.type === 'image');
+  const scanR = await att('sken.pdf');
+  const scanImgs = imgs(scanR);
+  const scanMeta = await Promise.all(scanImgs.map(c => sharp(Buffer.from(c.data, 'base64')).metadata()));
+  check('naskenované PDF -> strany 1–3 ako obrázky JPEG a next_page', !scanR.isError && scanR.data.format === 'pdf' && scanR.data.pages === 5
+    && JSON.stringify(scanR.data.page_images) === '[1,2,3]' && scanR.data.next_page === 4 && /sken/.test(scanR.data.note) && /page: 4/.test(scanR.data.note)
+    && scanImgs.length === 3 && scanImgs.every(c => c.mimeType === 'image/jpeg') && scanMeta.every(mt => mt.width === 1108 && mt.height === 1568),
+    JSON.stringify(scanR.data).slice(0, 400));
+  check('  každý obrázok má pred sebou číslo strany, poradie sedí', scanR.content.filter(c => c.type === 'text').slice(1).map(c => c.text).join(',') === 'Strana 1,Strana 2,Strana 3'
+    && (await Promise.all(scanImgs.map(color))).join(',') === 'modrá,červená,modrá');
+  const scanR2 = await att('sken.pdf', { page: 4 });
+  check('  page: 4 -> strany 4 a 5, koniec', !scanR2.isError && JSON.stringify(scanR2.data.page_images) === '[4,5]' && scanR2.data.next_page === null
+    && imgs(scanR2).length === 2 && (await Promise.all(imgs(scanR2).map(color))).join(',') === 'červená,modrá', JSON.stringify(scanR2.data).slice(0, 300));
+  const scanBad = await att('sken.pdf', { page: 9 });
+  check('  strana za koncom -> invalid_argument', scanBad.isError && scanBad.data.error === 'invalid_argument' && /5 strán/.test(scanBad.data.message), JSON.stringify(scanBad.data));
+  const mixR = await att('zmiesane.pdf');
+  check('PDF s textom aj skenom: text a upozornenie na stranu bez textu', !mixR.isError && /Sprievodny list/.test(mixR.data.text) && mixR.data.pages_without_text === '2'
+    && /page: 2/.test(mixR.data.note) && imgs(mixR).length === 0, JSON.stringify(mixR.data).slice(0, 300));
+  const mixP = await att('zmiesane.pdf', { page: 2 });
+  const mixMeta = imgs(mixP)[0] ? await sharp(Buffer.from(imgs(mixP)[0].data, 'base64')).metadata() : {};
+  check('  otočená naskenovaná strana príde na šírku', !mixP.isError && imgs(mixP).length === 1 && mixMeta.width === 1568 && mixMeta.height === 1108, JSON.stringify(mixP.data));
+  const textPage = await att('sprava.pdf', { page: 2 });
+  const tpStats = imgs(textPage)[0] ? await sharp(Buffer.from(imgs(textPage)[0].data, 'base64')).stats() : null;
+  check('  textovú stranu vykreslí aj s písmom (nie prázdna)', !textPage.isError && imgs(textPage).length === 1 && tpStats?.channels[0].min < 100, JSON.stringify(textPage.data));
+  const notPdf = await att('zapisnica.docx', { page: 1 });
+  check('  page pri inom formáte ako PDF -> invalid_argument', notPdf.isError && notPdf.data.error === 'invalid_argument', JSON.stringify(notPdf.data));
   const eml = await att('priloha.eml');
   check('priložený mail: hlavička aj text', !eml.isError && eml.data.format === 'mail' && /Predmet: Vnorený mail/.test(eml.data.text)
     && /Od: vnoreny@test\.local/.test(eml.data.text) && eml.data.text.includes('Text vnoreného mailu'), JSON.stringify(eml.data).slice(0, 300));

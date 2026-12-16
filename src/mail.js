@@ -19,6 +19,7 @@ const MailComposer = MailComposerModule.default || MailComposerModule;
 const addressparser = addressparserModule.default || addressparserModule;
 
 const MAX_SOURCE_BYTES = 6 * 1024 * 1024;
+const RECENT_TEXT_SEARCH_DAYS = 365;                // hľadanie v texte bez since: len posledný rok
 // get_attachment sťahuje z IMAP len vybranú prílohu. Limity sú kvôli pamäti kontajnera (384 MB).
 const MAX_ATTACHMENT_PART_BYTES = 30 * 1024 * 1024; // veľkosť prílohy v maile (base64)
 const MAX_ATTACHMENT_BYTES = 23 * 1024 * 1024;      // veľkosť prílohy po dekódovaní
@@ -446,6 +447,14 @@ export class Account {
     if (to) crit.to = String(to);
     if (subject) crit.subject = String(subject);
     if (text) crit.text = String(text);
+    // Hľadanie v texte prechádza telo každého mailu a vo veľkej schránke trvá aj desiatky sekúnd.
+    // Bez zadaného obdobia preto hľadáme len v mailoch z posledného roka; staršie na požiadanie cez since.
+    let recentOnly = null;
+    if (text && !s && !b) {
+      const d = new Date(Date.now() - RECENT_TEXT_SEARCH_DAYS * 86400 * 1000);
+      recentOnly = d.toISOString().slice(0, 10);
+      crit.since = new Date(recentOnly);
+    }
     if (!Object.keys(crit).length) crit.all = true;
 
     return this.withMailbox(mailbox, { readOnly: true }, async c => {
@@ -459,7 +468,14 @@ export class Account {
         }, { uid: true })) emails.push(this.summarize(m, mailbox));
       }
       emails.sort((x, y) => y.id - x.id);
-      return { account: this.id, mailbox, total: uids.length, offset, limit, has_more: offset + page.length < uids.length, emails };
+      return {
+        account: this.id, mailbox, total: uids.length, offset, limit, has_more: offset + page.length < uids.length,
+        ...(recentOnly ? {
+          searched_since: recentOnly,
+          note: `Text som hľadal len v mailoch od ${recentOnly} (posledný rok). Staršie nájdeš so since, napr. since: "2015-01-01".`,
+        } : {}),
+        emails,
+      };
     });
   }
 
@@ -574,7 +590,7 @@ export class Account {
     return oneAttachmentAtATime(() => this.readOneAttachment(args));
   }
 
-  async readOneAttachment({ id, message_id, mailbox = 'INBOX', index, filename, offset = 0, max_chars = 30000 }) {
+  async readOneAttachment({ id, message_id, mailbox = 'INBOX', index, filename, offset = 0, max_chars = 30000, page }) {
     const hasId = id !== undefined && id !== null && id !== '';
     if (!hasId && !message_id) throw new MailError('Zadaj id mailu alebo message_id.', 'invalid_argument');
     let loc;
@@ -592,7 +608,7 @@ export class Account {
     if (!got) throw this.notFound(loc.id, loc.mailbox);
 
     const attachment = { index: got.index, filename: got.file.filename, content_type: got.file.contentType, size: got.file.content.length };
-    const read = await readAttachment(got.file, { offset, max_chars }); // obsah prílohy sa tu presunie do vlákna
+    const read = await readAttachment(got.file, { offset, max_chars, page }); // obsah prílohy sa tu presunie do vlákna
     return { account: this.id, id: loc.id, mailbox: loc.mailbox, message_id: got.messageId, attachment, ...read };
   }
 

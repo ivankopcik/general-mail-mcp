@@ -190,21 +190,30 @@ export async function makeZip(files) {
   return Buffer.concat([...locals, cd, end]);
 }
 
-// Minimálne PDF: každá položka poľa je text jednej strany (len ASCII); prázdny reťazec = strana bez textu (ako sken)
+// Minimálne PDF: každá položka poľa je jedna strana: text (len ASCII) alebo naskenovaná strana (obrázok)
 export function makePdf(pages) {
-  const objs = [];
-  const n = pages.length;
-  objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
-  objs[2] = `<< /Type /Pages /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}] /Count ${n} >>`;
-  objs[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
-  pages.forEach((text, i) => {
-    const lines = text ? text.split('\n') : [];
-    const stream = lines.length
-      ? `BT /F1 12 Tf 72 720 Td 14 TL ${lines.map(l => `(${l.replace(/([\\()])/g, '\\$1')}) Tj T*`).join(' ')} ET`
-      : '';
-    objs[4 + i * 2] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${5 + i * 2} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`;
-    objs[5 + i * 2] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
-  });
+  // strana: text (riadky oddelené \n, '' = strana bez textu) alebo sken { jpeg, width, height, rotate },
+  // teda obrázok JPEG cez celú stranu A4 (rotate: /Rotate strany, napr. 90)
+  const objs = [null, '<< /Type /Catalog /Pages 2 0 R >>', null, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+  const kids = [];
+  for (const p of pages) {
+    const pg = objs.length;
+    kids.push(`${pg} 0 R`);
+    if (typeof p === 'string') {
+      const lines = p ? p.split('\n') : [];
+      const stream = lines.length
+        ? `BT /F1 12 Tf 72 720 Td 14 TL ${lines.map(l => `(${l.replace(/([\\()])/g, '\\$1')}) Tj T*`).join(' ')} ET`
+        : '';
+      objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${pg + 1} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`);
+      objs.push(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+    } else {
+      const stream = 'q 595 0 0 842 0 0 cm /Im1 Do Q';
+      objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842]${p.rotate ? ` /Rotate ${p.rotate}` : ''} /Contents ${pg + 1} 0 R /Resources << /XObject << /Im1 ${pg + 2} 0 R >> >> >>`);
+      objs.push(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+      objs.push(`<< /Type /XObject /Subtype /Image /Width ${p.width} /Height ${p.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n${p.jpeg.toString('latin1')}\nendstream`);
+    }
+  }
+  objs[2] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages.length} >>`;
   let out = '%PDF-1.4\n';
   const offsets = [];
   for (let k = 1; k < objs.length; k++) {

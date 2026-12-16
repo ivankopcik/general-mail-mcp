@@ -204,6 +204,65 @@ await section('[U10] expirovaný token: odmietne sa, ale log vie povedať, komu 
   check('expirovaný refresh token sa maže hneď ako doteraz', !p.store.data.refresh[sha(t.refresh_token)]);
 });
 
+await section('[U12] OAuth: nepoužívané registrácie klientov sa mažú, používané nikdy', async () => {
+  const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+  const nowS = () => Math.floor(Date.now() / 1000);
+  const day = 86400;
+  const p = new OwnerOAuthProvider();
+  const reg = async (name, issuedAgo) => {
+    const c = await p.clientsStore.registerClient({ client_name: name, redirect_uris: ['http://localhost/cb'] });
+    p.store.data.clients[c.client_id].client_id_issued_at = nowS() - issuedAgo;
+    return c.client_id;
+  };
+  const stale = await reg('stary-nepouzity', 40 * day);
+  const fresh = await reg('novy-nepouzity', 2 * day);
+  const withRefresh = await reg('stary-s-tokenom', 40 * day);
+  const recentlyUsed = await reg('stary-nedavno-pouzity', 40 * day);
+  p.store.data.refresh.x1 = { clientId: withRefresh, expiresAt: nowS() + 100 * day };
+  p.store.data.clients[recentlyUsed].last_used_at = nowS() - 3 * day;
+  const removed = p.store.prune();
+  const has = id => !!p.store.data.clients[id];
+  check('zmaže sa len registrácia bez tokenu nečinná viac ako 30 dní', removed === 1 && !has(stale) && has(fresh) && has(withRefresh) && has(recentlyUsed),
+    JSON.stringify({ removed, stale: has(stale), fresh: has(fresh), withRefresh: has(withRefresh), recentlyUsed: has(recentlyUsed) }));
+
+  // obnova prihlásenia po dlhej nečinnosti: starý refresh token sa zmaže ešte pred vydaním nových,
+  // klient pritom nesmie vyzerať ako nepoužívaný
+  const sleeper = await reg('obnova-po-40-dnoch', 60 * day);
+  p.store.data.clients[sleeper].last_used_at = nowS() - 40 * day;
+  p.store.data.refresh[sha('rt-sleeper')] = { clientId: sleeper, scopes: ['mail'], expiresAt: nowS() + 100 * day };
+  p.store.save();
+  const t = await p.exchangeRefreshToken({ client_id: sleeper }, 'rt-sleeper');
+  check('obnova po dlhej nečinnosti klienta nezmaže', !!t.access_token && has(sleeper));
+
+  // pri štarte servera sa nepoužívané registrácie zmažú aj zo súboru
+  const stale2 = await reg('stary-pri-starte', 45 * day);
+  p.store.save();
+  const p2 = new OwnerOAuthProvider();
+  check('pri štarte sa zmaže zo súboru', !p2.store.data.clients[stale2] && !!p2.store.data.clients[sleeper]);
+
+  // strop počtu registrácií: ustúpi len registrácia bez tokenu, pripojenie s tokenom nikdy
+  const saved = p2.store.data.clients;
+  const fake = {};
+  for (let i = 0; i < 199; i++) {
+    fake['f' + i] = { client_id: 'f' + i, client_id_issued_at: nowS() - 10 * day };
+    p2.store.data.refresh['rf' + i] = { clientId: 'f' + i, expiresAt: nowS() + day };
+  }
+  fake.lonely = { client_id: 'lonely', client_id_issued_at: nowS() };
+  p2.store.data.clients = fake;
+  p2.store.save();
+  const added = await p2.clientsStore.registerClient({ client_name: 'novy-pri-strope', redirect_uris: ['http://localhost/cb'] });
+  const c2 = p2.store.data.clients;
+  check('pri strope ustúpi registrácia bez tokenu', Object.keys(c2).length === 200 && !c2.lonely && !!c2[added.client_id] && !!c2.f0);
+  p2.store.data.refresh.rnew = { clientId: added.client_id, expiresAt: nowS() + day };
+  let err = null;
+  try { await p2.clientsStore.registerClient({ client_name: 'navyse', redirect_uris: ['http://localhost/cb'] }); } catch (e) { err = e; }
+  check('ak majú všetky token, nová registrácia sa odmietne', !!err && Object.keys(p2.store.data.clients).length === 200 && !!p2.store.data.clients.f0, String(err));
+  // upratanie, aby ďalšie testy nemali 200 klientov
+  p2.store.data.clients = saved;
+  for (const k of Object.keys(p2.store.data.refresh)) if (/^r(f\d+|new)$/.test(k)) delete p2.store.data.refresh[k];
+  p2.store.save();
+});
+
 await section('[U11] message_id: nájde mail v inom priečinku, presná zhoda', async () => {
   const mid = `<u11-${Date.now()}@test.local>`;
   await acc.withClient(c => c.append('Archive', `From: a@test.local\r\nTo: ivan@test.local\r\nSubject: u11\r\nMessage-ID: ${mid}\r\n\r\nx`, []));

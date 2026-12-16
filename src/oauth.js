@@ -29,6 +29,11 @@ const MAX_IMAP_CHECK_FAILURES = 2; // na jeden limit
 // Expirovaný access token (len hash) ostane ešte 7 dní v oauth.json. Neplatí, ale log vďaka nemu vie povedať,
 // ktorému klientovi expiroval (napr. Claude si zabudol obnoviť prihlásenie).
 const KEEP_EXPIRED_ACCESS_S = 7 * 86400;
+// Registrácie klientov (DCR) bez platného tokenu sa po 30 dňoch nečinnosti zmažú (nedokončené pripojenia,
+// odobraté konektory). Registrovať sa môže ktokoľvek, preto je aj strop počtu; pri ňom ustúpia len
+// registrácie bez tokenu, nikdy pripojenie, ktoré sa prihlásilo a funguje.
+const UNUSED_CLIENT_S = 30 * 86400;
+const MAX_CLIENTS = 200;
 
 const safeEqual = (a, b) => crypto.timingSafeEqual(
   crypto.createHash('sha256').update(String(a)).digest(),
@@ -55,7 +60,6 @@ class Store {
     this.data = { clients: {}, access: {}, refresh: {}, owner: {} };
     try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch {}
     this.reload();
-    this.prune();
   }
   // Ak súbor zmenil iný proces (napr. --revoke-all), načíta ho znova.
   reload() {
@@ -80,12 +84,36 @@ class Store {
       const keep = k === 'access' ? KEEP_EXPIRED_ACCESS_S : 0;
       for (const [h, v] of Object.entries(this.data[k] || {})) if (v.expiresAt && v.expiresAt + keep < t) delete this.data[k][h];
     }
+    let removed = 0;
+    for (const id of this.unusedClients()) {
+      if (this.lastActive(id) + UNUSED_CLIENT_S < t) { delete this.data.clients[id]; removed++; }
+    }
+    return removed;
+  }
+  // Klienti bez tokenu (ani expirovaného access tokenu, ktorý sa ešte drží kvôli logu), najdlhšie nečinní prví.
+  unusedClients() {
+    const withTokens = new Set([...Object.values(this.data.access), ...Object.values(this.data.refresh)].map(v => v.clientId));
+    return Object.keys(this.data.clients).filter(id => !withTokens.has(id)).sort((a, b) => this.lastActive(a) - this.lastActive(b));
+  }
+  // posledné použitie (prihlasovanie, vydanie alebo obnova tokenu), inak čas registrácie
+  lastActive(id) {
+    const c = this.data.clients[id] || {};
+    return c.last_used_at || c.client_id_issued_at || 0;
+  }
+  touchClient(id) {
+    const c = this.data.clients[id];
+    if (c) c.last_used_at = now();
   }
 }
 
 export class OwnerOAuthProvider {
   constructor() {
     this.store = new Store(path.join(config.dataDir, 'oauth.json'));
+    const removed = this.store.prune();
+    if (removed) {
+      this.store.save();
+      log(`[oauth] zmazané nepoužívané registrácie klientov (bez prihlásenia viac ako 30 dní): ${removed}`);
+    }
     this.codes = new Map();    // code -> {...}
     this.pending = new Map();  // reqId -> {clientId, params, expires}
     this.failures = [];             // časy neúspešných prihlásení (všetky adresy spolu)
@@ -110,11 +138,15 @@ export class OwnerOAuthProvider {
           }
         }
         const full = { ...client, client_id: client.client_id || rand(16), client_id_issued_at: client.client_id_issued_at || now() };
-        // obmedzíme počet registrácií, aby súbor nerástol donekonečna
-        const ids = Object.keys(store.data.clients);
-        if (ids.length > 200) {
-          ids.sort((a, b) => (store.data.clients[a].client_id_issued_at || 0) - (store.data.clients[b].client_id_issued_at || 0));
-          for (const id of ids.slice(0, ids.length - 200)) delete store.data.clients[id];
+        // obmedzíme počet registrácií, aby súbor nerástol donekonečna; ustúpia len registrácie bez tokenu
+        const over = Object.keys(store.data.clients).length + 1 - MAX_CLIENTS;
+        if (over > 0) {
+          const unused = store.unusedClients();
+          if (unused.length < over) {
+            log('[oauth] registrácia nového klienta odmietnutá: priveľa registrácií');
+            throw new InvalidClientMetadataError('Priveľa registrovaných klientov, skús to neskôr.');
+          }
+          for (const id of unused.slice(0, over)) delete store.data.clients[id];
         }
         store.data.clients[full.client_id] = full;
         store.save();
@@ -128,6 +160,10 @@ export class OwnerOAuthProvider {
   // Krok 1: Claude nás pošle na /authorize -> ukážeme prihlasovací formulár
   async authorize(client, params, res) {
     this.gc();
+    // klient práve prihlasuje: jeho registrácia sa nesmie zmazať ako nepoužívaná skôr, než dostane token
+    this.store.reload();
+    this.store.touchClient(client.client_id);
+    this.store.save();
     const reqId = rand(24);
     this.pending.set(reqId, { clientId: client.client_id, params, expires: Date.now() + PENDING_TTL_MS });
     res.status(200).type('html').send(loginPage({ reqId, clientName: client.client_name || 'Claude' }));
@@ -353,6 +389,8 @@ export class OwnerOAuthProvider {
   // Volajúci musí tesne predtým zavolať store.reload() (bez await medzi tým), aby sa neprepísali zmeny iného procesu.
   // accounts: id povolených účtov; chýba len pri tokenoch spred zavedenia výberu (tie majú prístup ku všetkým).
   issue(clientId, scopes, resource, accounts) {
+    // najprv poznačiť použitie: pri obnove už starý refresh token nie je v súbore a prune by klienta zmazal
+    this.store.touchClient(clientId);
     this.store.prune();
     const access = rand(32);
     const refresh = rand(32);

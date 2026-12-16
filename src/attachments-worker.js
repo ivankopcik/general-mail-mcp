@@ -8,7 +8,9 @@ import { MailError } from './errors.js';
 const { kind, data, opts } = workerData;
 try {
   const result = await extractText(kind, Buffer.from(data.buffer, data.byteOffset, data.byteLength), opts);
-  parentPort.postMessage({ result });
+  // PDF vráti aj obsah (bez kopírovania): strany bez textu sa potom prevedú na obrázky
+  if (kind === 'pdf') parentPort.postMessage({ result, data }, [data.buffer]);
+  else parentPort.postMessage({ result });
 } catch (err) {
   if (err instanceof MailError) parentPort.postMessage({ error: { message: err.message, code: err.code } });
   else {

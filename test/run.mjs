@@ -109,10 +109,13 @@ try {
     ['chyba nástroja s kódom', /^\[nástroj\] .* list_emails schránka=ivan CHYBA unknown_account \d+ms$/m.test(log)],
     ['hľadanie: názvy filtrov a počet nájdených, bez hľadaného textu', /^\[nástroj\] .* search_emails schránka=ivan ok \d+ms hľadanie=query,since nájdené=0$/m.test(log)
       && /^\[nástroj\] .* search_emails schránka=ivan ok \d+ms hľadanie=subject nájdené=1$/m.test(log) && !log.includes('TajnyHladanyText')],
+    ['hľadanie textu bez since: v logu, že len posledný rok', /^\[nástroj\] .* search_emails schránka=ivan ok \d+ms hľadanie=query,since\(rok\) nájdené=1$/m.test(log)
+      && !log.includes('SlovoZMinulosti')],
     ['čítanie príloh: formát v logu, bez názvov súborov a obsahu', /^\[nástroj\] .* get_attachment schránka=ivan ok \d+ms formát=pdf$/m.test(log)
       && /^\[nástroj\] .* get_attachment schránka=ivan ok \d+ms formát=obrázok$/m.test(log)
       && /^\[nástroj\] .* get_attachment schránka=ivan CHYBA unsupported \d+ms$/m.test(log)
-      && !/zapisnica|rozpocet|Uznesenie|Žiadosť/.test(log)],
+      && /^\[nástroj\] .* get_attachment schránka=ivan ok \d+ms formát=pdf obrázky=3$/m.test(log)
+      && !/zapisnica|rozpocet|Uznesenie|Žiadosť|Sprievodny|sken\.pdf/.test(log)],
     ['odmietnutý /mcp bez tokenu', /^\[oauth\] \/mcp odmietnuté: chýba token \(IP .+\)$/m.test(log)],
     ['odmietnutý /mcp s neznámym tokenom', /^\[oauth\] \/mcp odmietnuté: neznámy token .*\(IP .+\)$/m.test(log)],
     ['obnova prihlásenia', /^\[oauth\] test\([\w-]{6}\): prihlásenie obnovené$/m.test(log)],

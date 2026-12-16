@@ -3,11 +3,15 @@
 // - dokumenty sa čítajú v samostatnom vlákne s limitom času a pamäte (attachments-worker.js),
 //   takže poškodený alebo zámerne škodlivý súbor nezablokuje ani nezhodí server,
 // - ZIP (docx, xlsx, pptx, odt, …) sa rozbaľuje s limitom veľkosti (ochrana pred "zip bombou"),
-// - PDF sa číta bez spúšťania kódu z PDF (isEvalSupported: false), obrázky s limitom počtu pixelov.
+// - PDF sa číta bez spúšťania kódu z PDF (isEvalSupported: false), obrázky s limitom počtu pixelov,
+// - strany PDF bez textu (skeny) prevedie na obrázky samostatný proces (pdf-pages.js) s limitom času;
+//   keby PDF zabralo priveľa pamäte, ukončí sa ten proces, nie server.
 // Nič sa neukladá na disk.
 
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { fork } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { MailError } from './errors.js';
 
@@ -20,6 +24,9 @@ const IMAGE_MAX_SIDE = 1568;                   // Claude väčšie obrázky aj t
 const IMAGE_MAX_BYTES = 3.5 * 1024 * 1024;     // Claude berie obrázok do 5 MB v base64
 const IMAGE_MAX_PIXELS = 50_000_000;           // 50 Mpx: fotky z mobilov prejdú
 const MAX_COLS = 500;
+const PDF_IMAGE_PAGES = 3;                     // strán PDF ako obrázky na jedno volanie (každá ~2 300 tokenov)
+const PDF_IMAGES_MAX_BYTES = 3 * 1024 * 1024;  // obrázky strán spolu na jedno volanie (strana býva 150–500 kB)
+const PDF_MIN_PAGE_CHARS = 20;                 // strana s menej znakmi (bez medzier) je bez textu, asi sken
 
 const unsupported = msg => new MailError(msg, 'unsupported');
 const invalidFile = msg => new MailError(msg, 'invalid_file');
@@ -357,7 +364,9 @@ async function pdfText(buf, limit) {
     }
     const multi = numPages > 1;
     const text = pages.map((t, i) => (multi ? `— strana ${i + 1} —\n` : '') + t.trim()).join('\n\n');
-    return { format: 'pdf', pages: numPages, text, complete: pages.length === numPages, empty: !pages.some(t => t.trim()) };
+    // strany bez textu (alebo len s číslom strany či pečiatkou): asi sken, dajú sa poslať ako obrázky
+    const noText = pages.map((t, i) => (t.replace(/\s+/g, '').length < PDF_MIN_PAGE_CHARS ? i + 1 : 0)).filter(Boolean);
+    return { format: 'pdf', pages: numPages, text, complete: pages.length === numPages, noText, scanned: pages.length > 0 && noText.length === pages.length };
   } finally {
     await pdf.loadingTask?.destroy().catch(() => {});
   }
@@ -403,6 +412,7 @@ export async function extractText(kind, buf, { limit = Infinity, charset } = {})
 
 const WORKER_URL = new URL('./attachments-worker.js', import.meta.url);
 
+// Vráti { result, data }: data je obsah prílohy, ktorý vlákno pri PDF vráti späť (na prevod strán na obrázky).
 function extractInWorker(kind, buf, opts) {
   return new Promise((resolve, reject) => {
     // Dáta sa do vlákna presunú bez kopírovania, ak buf zaberá celý svoj ArrayBuffer (tak ho vytvára
@@ -423,12 +433,87 @@ function extractInWorker(kind, buf, opts) {
       fn(v);
     };
     const timer = setTimeout(() => finish(reject, new MailError('Čítanie prílohy trvalo priveľmi dlho, zastavil som ho.', 'timeout')), WORKER_TIMEOUT_MS);
-    w.once('message', m => (m.error ? finish(reject, new MailError(m.error.message, m.error.code)) : finish(resolve, m.result)));
+    w.once('message', m => (m.error ? finish(reject, new MailError(m.error.message, m.error.code)) : finish(resolve, m)));
     w.once('error', err => finish(reject, err?.code === 'ERR_WORKER_OUT_OF_MEMORY'
       ? new MailError('Príloha je na prečítanie priveľká (došla pamäť).', 'too_large')
       : invalidFile('Prílohu sa nepodarilo prečítať.')));
     w.once('exit', () => finish(reject, invalidFile('Prílohu sa nepodarilo prečítať.')));
   });
+}
+
+// ---------- strany PDF ako obrázky ----------
+
+const PDF_PAGES_PATH = fileURLToPath(new URL('./pdf-pages.js', import.meta.url));
+
+// Prevedie strany PDF od strany from na obrázky JPEG v samostatnom procese (pdf-pages.js).
+// Vráti { total, images: [{ page, width, height, data }], failed: [čísla strán], next: ďalšia strana alebo null }.
+function renderPdfPages(buf, from) {
+  return new Promise((resolve, reject) => {
+    const child = fork(PDF_PAGES_PATH, [], {
+      execArgv: ['--max-old-space-size=128'], // nededí prepínače servera
+      env: { PATH: process.env.PATH || '' },    // ani jeho premenné prostredia (heslá)
+      serialization: 'advanced',                // binárne dáta bez prevodu na text
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+    let done = false;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      fn(v);
+    };
+    const timer = setTimeout(() => finish(reject, new MailError('Prevod strán PDF na obrázky trval priveľmi dlho, zastavil som ho.', 'timeout')), WORKER_TIMEOUT_MS);
+    const toBuffer = u => Buffer.from(u.buffer, u.byteOffset, u.byteLength);
+    child.once('message', m => {
+      if (m?.error) return finish(reject, new MailError(m.error.message, m.error.code));
+      const r = m?.result;
+      if (!r) return finish(reject, invalidFile('Strany PDF sa nepodarilo previesť na obrázky.'));
+      finish(resolve, { ...r, images: r.images.map(i => ({ ...i, data: toBuffer(i.data) })) });
+    });
+    child.once('error', () => finish(reject, invalidFile('Strany PDF sa nepodarilo previesť na obrázky.')));
+    // Bez odpovede ho takmer vždy ukončil limit pamäte kontajnera (SIGKILL). Po odpovedi proces skončí sám
+    // (kód 0); setImmediate: správa s odpoveďou môže prísť až po udalosti exit.
+    child.once('exit', (code, signal) => setImmediate(() => {
+      if (done || code === 0) return;
+      console.error(`[prílohy] prevod strán PDF na obrázky skončil bez výsledku (${signal || 'kód ' + code})`);
+      finish(reject, signal === 'SIGKILL'
+        ? new MailError('Strana PDF je na prevod na obrázok priveľká (došla pamäť).', 'too_large')
+        : invalidFile('Strany PDF sa nepodarilo previesť na obrázky.'));
+    }));
+    child.send({ data: buf, from, count: PDF_IMAGE_PAGES, maxSide: IMAGE_MAX_SIDE, maxBytes: PDF_IMAGES_MAX_BYTES, quality: 80 });
+  });
+}
+
+// Čísla strán ako krátky text: [1, 2, 3, 7] -> "1–3, 7"
+export function pageRanges(nums) {
+  const out = [];
+  for (let i = 0; i < nums.length; i++) {
+    let j = i;
+    while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++;
+    out.push(j > i ? `${nums[i]}–${nums[j]}` : String(nums[i]));
+    i = j;
+  }
+  return out.join(', ');
+}
+
+// Výsledok get_attachment so stranami PDF ako obrázkami (images: [{ page, data, mimeType, width, height }]).
+async function pdfImages(buf, from, why) {
+  const r = await renderPdfPages(buf, from);
+  if (!r.images.length) throw invalidFile(`${r.failed.length > 1 ? 'Strany' : 'Stranu'} ${pageRanges(r.failed)} sa nepodarilo previesť na obrázok.`);
+  const shown = r.images.map(i => i.page);
+  const note = [
+    why,
+    shown.length > 1 ? `Strany ${pageRanges(shown)} z ${r.total} posielam ako obrázky.` : `Stranu ${shown[0]} z ${r.total} posielam ako obrázok.`,
+    r.failed.length ? `${r.failed.length > 1 ? 'Strany' : 'Stranu'} ${pageRanges(r.failed)} sa previesť nepodarilo.` : null,
+    r.next ? `Ďalšie strany vráti get_attachment s page: ${r.next}.` : null,
+  ].filter(Boolean).join(' ');
+  return {
+    format: 'pdf', pages: r.total, page_images: shown, next_page: r.next,
+    ...(r.failed.length ? { failed_pages: r.failed } : {}),
+    note,
+    images: r.images.map(i => ({ page: i.page, width: i.width, height: i.height, data: i.data, mimeType: 'image/jpeg' })),
+  };
 }
 
 // ---------- obrázky ----------
@@ -501,20 +586,31 @@ function pageOf(text, offset, max, complete) {
 
 // a: { content (Buffer), contentType, filename, charset } – príloha stiahnutá z IMAP. Pozor: obsah sa presunie
 // do vlákna na čítanie, a.content potom už nemusí byť použiteľný.
-// Vráti { format, text, offset, next_offset, total_chars, … }, pri obrázku { format, image: { data, mimeType }, … }.
-export async function readAttachment(a, { offset = 0, max_chars = 30000 } = {}) {
+// page: len PDF, strany od tejto vráti ako obrázky (inak sa to stane samo, keď PDF nemá text).
+// Vráti { format, text, offset, next_offset, total_chars, … }, pri obrázku { format, image: { data, mimeType }, … },
+// pri stranách PDF ako obrázkoch { format, pages, page_images, next_page, note, images: [...] }.
+export async function readAttachment(a, { offset = 0, max_chars = 30000, page } = {}) {
   const buf = a.content;
   if (!Buffer.isBuffer(buf) || !buf.length) throw invalidFile('Príloha je prázdna.');
   const kind = detectKind(buf, a.contentType, a.filename);
+  if (page !== undefined && page !== null && kind !== 'pdf') throw new MailError('page platí len pre PDF.', 'invalid_argument');
+  if (kind === 'pdf' && page) return pdfImages(buf, page);
   if (kind === 'image') return imageResult(buf);
   if (kind === 'ole') throw unsupported('Starý formát Word, Excel alebo PowerPoint (.doc, .xls, .ppt), prípadne dokument chránený heslom, zatiaľ neviem prečítať.');
   if (kind === 'unknown') throw unsupported(`Tento typ prílohy (${String(a.contentType || 'neznámy').slice(0, 100)}) neviem prečítať.`);
-  const r = await extractInWorker(kind, buf, { limit: offset + max_chars + 1, charset: a.charset || undefined });
-  const text = normalize(r.text);
-  if (r.empty || !text.trim()) {
-    throw new MailError(kind === 'pdf'
-      ? 'PDF neobsahuje text, je to asi naskenovaný dokument. Ten zatiaľ prečítať neviem.'
-      : 'Príloha neobsahuje žiadny text.', 'no_text');
+  const { result: r, data } = await extractInWorker(kind, buf, { limit: offset + max_chars + 1, charset: a.charset || undefined });
+  if (kind === 'pdf' && r.scanned && data) {
+    return pdfImages(Buffer.from(data.buffer, data.byteOffset, data.byteLength), 1, 'PDF neobsahuje text, je to asi naskenovaný dokument.');
   }
-  return { format: r.format, ...(r.pages ? { pages: r.pages } : {}), ...pageOf(text, offset, max_chars, r.complete !== false) };
+  const text = normalize(r.text);
+  if (!text.trim()) throw new MailError('Príloha neobsahuje žiadny text.', 'no_text');
+  const out = { format: r.format, ...(r.pages ? { pages: r.pages } : {}), ...pageOf(text, offset, max_chars, r.complete !== false) };
+  if (r.noText?.length) {
+    const list = pageRanges(r.noText);
+    out.pages_without_text = list;
+    out.note = r.noText.length > 1
+      ? `Strany ${list} nemajú text (asi sken alebo obrázok). Ako obrázky ich vráti get_attachment s page: ${r.noText[0]}.`
+      : `Strana ${list} nemá text (asi sken alebo obrázok). Ako obrázok ju vráti get_attachment s page: ${r.noText[0]}.`;
+  }
+  return out;
 }

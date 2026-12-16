@@ -4,8 +4,8 @@ Vzdialený MCP server pre IMAP/SMTP e-mailové účty s OAuth prihlásením, pri
 
 ## Čo vie
 
-- `list_accounts`, `list_mailboxes`, `list_emails`, `search_emails`, `get_email`, `get_emails`
-- `get_attachment` – obsah prílohy: PDF, Word, Excel, PowerPoint, OpenDocument, text, CSV, HTML a priložený mail ako text (dlhý po častiach), obrázky zmenšené ako obrázok; naskenované PDF, staré .doc/.xls a zaheslované dokumenty nie
+- `list_accounts`, `list_mailboxes`, `list_emails`, `search_emails` (text bez `since` len v mailoch z posledného roka), `get_email`, `get_emails`
+- `get_attachment` – obsah prílohy: PDF, Word, Excel, PowerPoint, OpenDocument, text, CSV, HTML a priložený mail ako text (dlhý po častiach), obrázky zmenšené ako obrázok, naskenované PDF ako obrázky strán (po 3); staré .doc/.xls a zaheslované dokumenty nie
 - `archive_emails`, `trash_emails`, `move_emails`, `mark_emails` – natrvalo nemaže nič
 - `save_draft`, `send_email` (nový, odpoveď, odpoveď všetkým), `forward_email`, `send_draft`
 - mail sa dá zadať cez `id` (platí v priečinku) alebo `message_id`, ktoré sa pri presune (napr. archivácii) nemení
