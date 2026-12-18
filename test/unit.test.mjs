@@ -167,16 +167,16 @@ await section('[U7] zapamätané zariadenia: strop, vyhadzovanie podľa použiti
 });
 
 await section('[U9] výber schránok pre pripojenie: pohľad na účty a token', async () => {
-  const view = accounts.subset(['druhy']);
+  const view = accounts.subset(['druhy@test.local']);
   check('pohľad obsahuje len vybraný účet a ten je predvolený', view.all().map(a => a.id).join(',') === 'druhy' && view.defaultId === 'druhy' && view.get().id === 'druhy');
   check('vybraný účet sa nájde aj podľa e-mailu', view.get('druhy@test.local').id === 'druhy');
   const e = (() => { try { view.get('ivan'); } catch (err) { return err; } })();
   check('nevybraný účet -> unknown_account', e?.code === 'unknown_account', e?.message);
-  check('predvolený z konfigurácie ostáva predvoleným, ak je vybraný', accounts.subset(['druhy', 'ivan']).defaultId === 'ivan');
+  check('predvolený z konfigurácie ostáva predvoleným, ak je vybraný', accounts.subset(['druhy@test.local', 'ivan@test.local']).defaultId === 'ivan');
 
   const p = new OwnerOAuthProvider();
-  const t1 = p.issue('klient', ['mail'], undefined, ['druhy']);
-  check('token nesie vybrané schránky', JSON.stringify((await p.verifyAccessToken(t1.access_token)).extra) === '{"accounts":["druhy"]}');
+  const t1 = p.issue('klient', ['mail'], undefined, ['druhy@test.local']);
+  check('token nesie vybrané schránky', JSON.stringify((await p.verifyAccessToken(t1.access_token)).extra) === '{"accounts":["druhy@test.local"]}');
   const t2 = p.issue('klient', ['mail'], undefined);
   check('starší token bez výberu nemá obmedzenie (prístup ku všetkým)', (await p.verifyAccessToken(t2.access_token)).extra === undefined);
 });
@@ -200,7 +200,7 @@ await section('[U13] id účtov z adries: bodky, rovnaký začiatok adresy, pora
   check('dve rovnaké zadané id sa odmietnu', /Duplicitné id účtu: x/.test(err([{ id: 'x', email: 'a@x.sk' }, { id: 'x', email: 'b@x.sk' }]) || ''));
 });
 
-await section('[U14] heslo a prístup pripojenia sa viažu na adresu schránky, nie na id', async () => {
+await section('[U14] heslo a prístup pripojenia sa viažu na adresu schránky, nie na id; staré tokeny sa prevedú', async () => {
   const { getPassword } = await import('../src/secrets.js');
   setPasswords('u14', { imap: 'heslo-a' }, 'a@u14.sk');
   check('heslo sa nájde podľa id a adresy', getPassword('u14', 'imap', 'a@u14.sk') === 'heslo-a');
@@ -211,7 +211,24 @@ await section('[U14] heslo a prístup pripojenia sa viažu na adresu schránky, 
   check('heslo uložené pred zavedením adresy platí ďalej pre svoje id', getPassword('ivan', 'imap', 'ivan@test.local') === GM.pass);
 
   check('pripojenie s adresou schránky vidí len ju', accounts.subset(['druhy@test.local']).all().map(a => a.id).join() === 'druhy');
-  check('staršie tokeny s id účtov fungujú ďalej', accounts.subset(['druhy', 'ivan@test.local']).all().map(a => a.id).join() === 'ivan,druhy');
+  check('id účtu namiesto adresy nič nesprístupní (id sa môže zmeniť)', accounts.subset(['druhy', 'ivan']).all().length === 0);
+
+  // tokeny spred 1.5 s id účtov: pri štarte sa raz prevedú na adresy (podľa id, ktoré platia pri prechode)
+  const day = 86400;
+  const nowS = () => Math.floor(Date.now() / 1000);
+  const p0 = new OwnerOAuthProvider();
+  p0.store.data.access.u14a = { clientId: 'u14', scopes: ['mail'], accounts: ['druhy', 'zmazany'], expiresAt: nowS() + day };
+  p0.store.data.refresh.u14r = { clientId: 'u14', scopes: ['mail'], accounts: ['ivan@test.local', 'druhy'], expiresAt: nowS() + day };
+  p0.store.data.access.u14all = { clientId: 'u14', scopes: ['mail'], expiresAt: nowS() + day };
+  p0.store.save();
+  const p1 = new OwnerOAuthProvider();
+  const d = p1.store.data;
+  check('starý token s id: pri štarte prevedený na adresy, neznáme id vynechané', JSON.stringify(d.access.u14a.accounts) === '["druhy@test.local"]', JSON.stringify(d.access.u14a));
+  check('  aj refresh token, adresy ostanú', JSON.stringify(d.refresh.u14r.accounts) === '["ivan@test.local","druhy@test.local"]', JSON.stringify(d.refresh.u14r));
+  check('  token bez výberu ostane bez výberu (prístup ku všetkým)', d.access.u14all.accounts === undefined);
+  for (const k of ['u14a', 'u14all']) delete d.access[k];
+  delete d.refresh.u14r;
+  p1.store.save();
   check('neznáma adresa nič nesprístupní', accounts.subset(['cudzi@test.local']).all().length === 0);
 });
 

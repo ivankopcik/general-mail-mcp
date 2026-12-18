@@ -90,6 +90,21 @@ class Store {
     }
     return removed;
   }
+  // Tokeny spred verzie 1.5 majú vo výbere schránok (accounts) id účtov. Id sa však môže neskôr zmeniť
+  // (odvodzuje sa z adresy, config.js) a pripadnúť inej schránke, preto ich raz prevedieme na adresy podľa id,
+  // ktoré platia pri štarte (pri prechode na 1.5 rovnaké ako predtým). Neznáme id sa vynechá. Vráti počet tokenov.
+  migrateAccounts() {
+    const emailById = new Map(config.accounts.map(a => [a.id, a.email]));
+    let changed = 0;
+    for (const k of ['access', 'refresh']) {
+      for (const v of Object.values(this.data[k] || {})) {
+        if (!Array.isArray(v.accounts) || v.accounts.every(x => String(x).includes('@'))) continue;
+        v.accounts = [...new Set(v.accounts.map(x => (String(x).includes('@') ? String(x) : emailById.get(String(x)))).filter(Boolean))];
+        changed++;
+      }
+    }
+    return changed;
+  }
   // Klienti bez tokenu (ani expirovaného access tokenu, ktorý sa ešte drží kvôli logu), najdlhšie nečinní prví.
   unusedClients() {
     const withTokens = new Set([...Object.values(this.data.access), ...Object.values(this.data.refresh)].map(v => v.clientId));
@@ -110,10 +125,10 @@ export class OwnerOAuthProvider {
   constructor() {
     this.store = new Store(path.join(config.dataDir, 'oauth.json'));
     const removed = this.store.prune();
-    if (removed) {
-      this.store.save();
-      log(`[oauth] zmazané nepoužívané registrácie klientov (bez prihlásenia viac ako 30 dní): ${removed}`);
-    }
+    const migrated = this.store.migrateAccounts();
+    if (removed || migrated) this.store.save();
+    if (removed) log(`[oauth] zmazané nepoužívané registrácie klientov (bez prihlásenia viac ako 30 dní): ${removed}`);
+    if (migrated) log(`[oauth] výber schránok v tokenoch prevedený z id účtov na adresy schránok: ${migrated}`);
     this.codes = new Map();    // code -> {...}
     this.pending = new Map();  // reqId -> {clientId, params, expires}
     this.failures = [];             // časy neúspešných prihlásení (všetky adresy spolu)
@@ -389,8 +404,7 @@ export class OwnerOAuthProvider {
   }
 
   // Volajúci musí tesne predtým zavolať store.reload() (bez await medzi tým), aby sa neprepísali zmeny iného procesu.
-  // accounts: adresy povolených schránok (staršie tokeny id účtov); chýba len pri tokenoch spred zavedenia výberu
-  // (tie majú prístup ku všetkým).
+  // accounts: adresy povolených schránok; chýba len pri tokenoch spred zavedenia výberu (tie majú prístup ku všetkým).
   issue(clientId, scopes, resource, accounts) {
     // najprv poznačiť použitie: pri obnove už starý refresh token nie je v súbore a prune by klienta zmazal
     this.store.touchClient(clientId);

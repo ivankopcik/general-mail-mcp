@@ -967,11 +967,11 @@ export class Accounts {
     return acc;
   }
   // Pohľad len na vybrané účty (pre pripojenie, ktoré má prístup len k niektorým schránkam).
-  // allowed: adresy schránok (tokeny od verzie 1.5), staršie tokeny majú id účtov.
+  // allowed: adresy schránok, nie id (id sa môže zmeniť; staršie tokeny s id prevedie oauth.js pri štarte).
   // Predvolený je config.defaultAccount, ak je medzi nimi, inak prvý povolený. Účty (a ich IMAP spojenia) sú zdieľané.
   subset(allowed) {
     const set = new Set(allowed);
-    const list = this.all().filter(a => set.has(a.acc.email) || set.has(a.id));
+    const list = this.all().filter(a => set.has(a.acc.email));
     const defaultId = list.some(a => a.id === config.defaultAccount) ? config.defaultAccount : list[0]?.id;
     return {
       defaultId,
