@@ -28,7 +28,7 @@ Gmail: `imap.gmail.com` (993) a `smtp.gmail.com` (465), heslo aplikácie (vyžad
 
 ## Schránka len na čítanie
 
-Účet s `"access": "read"` sa len číta: priečinky sa otvárajú cez EXAMINE a presun, archív, kôš, príznaky, koncepty aj odosielanie skončia chybou `read_only` (kontroluje to trieda `Account`, nie len nástroj). Predvolene `"access": "full"`. `list_accounts` ukazuje `access`.
+Účet s `"access": "read"` sa len číta: priečinky sa otvárajú cez EXAMINE a presun, archív, kôš, príznaky, koncepty aj odosielanie skončia chybou `read_only` (kontroluje to trieda `Account`, nie len nástroj). Predvolene `"access": "full"`; iná hodnota ako `full` znamená len čítanie. `list_accounts` ukazuje `access`. Kontrola platí pre metódy triedy; `getClient()` a `withClient()` dávajú surové IMAP spojenie bez kontroly a mimo knižnice sa nemajú používať.
 
 ## Použitie ako knižnica
 
@@ -46,10 +46,10 @@ const accounts = createAccounts(rawAccounts, {     // rawAccounts: rovnaký tvar
 const acc = accounts.get('predajna-1');
 const r = await acc.fetchNew({ mailbox: 'INBOX', uidValidity, afterUid, limit: 100 });
 // uložiť r.uid_validity a r.highest_uid, pri r.has_more zavolať znova
-await accounts.closeAll();
+await accounts.closeAll();                         // koniec práce: potom už MailError closed
 ```
 
-Import knižnice nečíta premenné prostredia, nespúšťa server ani časovače a nevolá `process.exit`: chyba konfigurácie je výnimka `MailError` s kódom `invalid_config`. Ďalšie voľby: `sendLimitPerHour`, `maxAttachmentBytes`, `defaultAccount`, `setupHint`, `env` (pre `password_env`). Export: `createAccounts`, `Accounts`, `Account`, `MailError`, `assignAccountIds`, `normalizeAccounts`, `mailUrl`, `readAttachment`, `detectKind`.
+Import knižnice nečíta premenné prostredia, nespúšťa server ani časovače a nevolá `process.exit`: chyba konfigurácie je výnimka `MailError` s kódom `invalid_config`. Ďalšie voľby: `sendLimitPerHour`, `maxAttachmentBytes`, `defaultAccount`, `setupHint`, `env` (pre `password_env`). `closeAll()` je koniec práce (napr. pri vypínaní): čakajúce požiadavky skončia chybou `closed`, spojenia sa zavrú a nové sa už neotvoria; na uvoľnenie spojení medzi behmi stačí `idleCloseMs`. `readAttachment(file, opts)` číta z kópie, buffer volajúceho ostane nezmenený. Export: `createAccounts`, `Accounts`, `Account`, `MailError`, `assignAccountIds`, `normalizeAccounts`, `mailUrl`, `readAttachment`, `detectKind`.
 
 `fetchNew` vráti maily s UID väčším ako `afterUid` od najstaršieho (najviac `limit`, strop 200) a `{ uid_validity, uid_validity_changed, highest_uid, has_more }`. Pri zmenenej alebo nezadanej `uidValidity` vráti maily od začiatku priečinka (so `since` len doručené od toho dňa). Položka má navyše `references`, `flags` a `headers` (hlavičky na triedenie pošty: `list_id`, `list_unsubscribe`, `auto_submitted`, `precedence`, `delivered_to[]`, `x_original_to`, `x_forwarded_to`; sťahujú sa bez tela, rovnaké `headers` vracia aj `getEmails`/`get_email`), pri Gmaile (`X-GM-EXT-1`) aj `thread_id`, `gm_msgid` a `labels`. Pri Gmaile stačí sledovať `await acc.specialMailbox('all')` (prijaté aj odoslané), inak INBOX a `specialMailbox('sent')`.
 

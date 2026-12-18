@@ -57,7 +57,7 @@ export function buildServer(accounts, { client = '?' } = {}) {
   const pick = a => accounts.get(a);
 
   const server = new McpServer(
-    { name: 'fbc-mail', version: '1.6.0', title: config.serverName },
+    { name: 'fbc-mail', version: '1.6.1', title: config.serverName },
     {
       instructions: (inline
         ? `E-mailové účty: ${list.map(a => `${a.id} (${a.acc.email})`).join(', ')}. `

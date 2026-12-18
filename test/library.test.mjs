@@ -80,6 +80,7 @@ await section('[L2] createAccounts: chyba konfigurácie je výnimka invalid_conf
   bad('neznámy defaultAccount', () => createAccounts([raw('a@x.sk')], { defaultAccount: 'z@x.sk' }), /z@x\.sk/);
   bad('maxConnections 0', () => createAccounts([raw('a@x.sk')], { maxConnections: 0 }), /maxConnections/);
   bad('getPassword nie je funkcia', () => createAccounts([raw('a@x.sk')], { getPassword: 'heslo' }), /getPassword/);
+  bad('idleCloseMs nad 2^31-1 (setTimeout by ho zmenil na 1 ms)', () => createAccounts([raw('a@x.sk')], { idleCloseMs: 2 ** 31 }), /idleCloseMs/);
   bad('password_env bez premennej', () => createAccounts([raw('a@x.sk', { imap: { password_env: 'HESLO_A' } })], { env: {} }), /HESLO_A/);
 
   const accs = createAccounts({ accounts: [raw('jan.novak@x.sk'), raw('info@x.sk', { access: 'read' }), raw('B@y.sk', { imap: { password_env: 'HESLO_B' } })] },
@@ -88,6 +89,13 @@ await section('[L2] createAccounts: chyba konfigurácie je výnimka invalid_conf
   check('access: predvolene full, zadané read', accs.get('jan-novak').access === 'full' && accs.get('info').access === 'read');
   check('read: can_send false aj so smtp', accs.get('info').info().can_send === false && accs.get('jan-novak').info().can_send === true, JSON.stringify(accs.get('info').info()));
   check('heslo z password_env cez options.env', accs.get('b').imapPass() === 'tajne');
+
+  // účet zadaný priamo do new Accounts (bez normalizeAccount): neznámy access znamená len čítanie, nie plný prístup
+  const [n] = lib.normalizeAccounts([raw('x@test.local')]);
+  const odd = new lib.Accounts([{ ...n, access: 'READ' }]).get();
+  const oddErr = await odd.markEmails({ ids: [1], read: true }).catch(x => x);
+  check('access iné ako "full" (napr. "READ") pri priamom new Accounts: len čítanie', odd.access === 'read' && oddErr?.code === 'read_only', oddErr?.message);
+  check('účet bez access (starší tvar): full', new lib.Accounts([{ ...n, access: undefined }]).get().access === 'full');
 
   const calls = [];
   const logs = [];
@@ -313,6 +321,48 @@ await section('[L5] maxConnections: najviac N spojení naraz, chyba jednej schr�
   await sleep(500);
   check('idleCloseMs: nečinné spojenie sa zavrie po nastavenom čase', openNow && !quick.get('a').client && quick.pool.open === 0, `open=${quick.pool.open}`);
   await quick.closeAll();
+});
+
+await section('[L6] readAttachment z knižnice nevyprázdni buffer volajúceho', async () => {
+  const text = 'Riadok prílohy\n'.repeat(1000); // > 4 kB: Buffer má vlastný ArrayBuffer (ten by sa presunul do vlákna)
+  const buf = Buffer.from(text, 'utf8');
+  const own = buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength;
+  const r = await lib.readAttachment({ content: buf, filename: 'poznamka.txt', contentType: 'text/plain' }, { max_chars: 1000 });
+  check('text sa prečíta', r.format === 'text' && r.text.startsWith('Riadok prílohy'), JSON.stringify(r).slice(0, 200));
+  check('buffer ostal celý', own && buf.length === Buffer.byteLength(text) && buf.toString('utf8') === text, `own=${own} len=${buf.length}`);
+  const ab = new Uint8Array(Buffer.from('a,b\n1,2\n')).buffer;
+  const r2 = await lib.readAttachment({ content: ab, filename: 'x.csv' });
+  check('ArrayBuffer aj Uint8Array ako obsah', r2.text?.includes('1,2') && ab.byteLength === 8, JSON.stringify(r2).slice(0, 200));
+  check('bez obsahu: invalid_argument', (await lib.readAttachment({ filename: 'x.txt' }).catch(e => e.code)) === 'invalid_argument');
+});
+
+await section('[L7] closeAll počas práce: čakajúci dostanú chybu closed, žiadne spojenie sa už neotvorí', async () => {
+  const list = [raw(GM.user, { id: 'a' }), raw(GM2.user, { id: 'b' })];
+  const accs = createAccounts(list, { getPassword: byLogin(list), log: () => {}, maxConnections: 1 });
+  const [a, b] = [accs.get('a'), accs.get('b')];
+  const ops = [a.listEmails({ limit: 1 }), b.listEmails({ limit: 1 }), b.fetchNew({ limit: 1 })].map(p => p.then(() => 'ok', e => e.code));
+  await sleep(5); // a sa práve pripája, b čaká na miesto
+  await accs.closeAll();
+  const st = await Promise.all(ops);
+  check('čakajúce operácie skončili chybou closed', st[1] === 'closed' && st[2] === 'closed', st.join());
+  check('po closeAll nie je otvorené žiadne spojenie', !a.client && !b.client && accs.pool.open === 0 && !accs.pool.hasWaiters, `a=${!!a.client} b=${!!b.client} open=${accs.pool.open}`);
+  await sleep(300);
+  check('ani o chvíľu sa žiadne neotvorí', !a.client && !b.client && accs.pool.open === 0, `open=${accs.pool.open}`);
+  check('ďalšie volanie: closed', (await a.listEmails().catch(e => e.code)) === 'closed');
+
+  // closeAll počas bežiacej operácie s otvoreným spojením: operácia dobehne (LOGOUT ide v imapflow za ňou)
+  // alebo skončí chybou closed, ale spojenie sa potom už znova neotvorí
+  const accs2 = createAccounts(list, { getPassword: byLogin(list), log: () => {} });
+  const a2 = accs2.get('a');
+  await a2.listEmails({ limit: 1 });
+  const running = a2.withMailbox('INBOX', {}, async c => { await sleep(100); return c.search({ all: true }, { uid: true }); }).then(() => 'ok', e => e.code || 'chyba');
+  await sleep(20);
+  await accs2.closeAll();
+  const res = await running;
+  await sleep(200);
+  check('bežiaca operácia dobehne alebo skončí chybou closed, spojenie sa znova neotvorí', ['ok', 'closed'].includes(res) && !a2.client && accs2.pool.open === 0,
+    `výsledok=${res} open=${accs2.pool.open}`);
+  check('  a ďalšia operácia už nie', (await a2.fetchNew().catch(e => e.code)) === 'closed' && !a2.client);
 });
 
 finish();

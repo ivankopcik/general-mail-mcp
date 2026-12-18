@@ -1,6 +1,6 @@
 {
   "name": "fbc-mail-mcp",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "private": true,
   "type": "module",
   "description": "Vzdialený MCP server pre IMAP/SMTP e-mailové účty s OAuth prihlásením (pre Claude konektor)",

@@ -36,10 +36,10 @@ const invalidConfig = msg => new MailError(msg, 'invalid_config');
 // Heslo z konfigurácie účtu (imap.password) má prednosť.
 export function mailOptions(options = {}) {
   const o = options || {};
-  const int = (name, def, min) => {
+  const int = (name, def, min, max = Number.MAX_SAFE_INTEGER) => {
     const v = o[name] ?? def;
     if (v === Infinity && name === 'maxConnections') return v;
-    if (!Number.isInteger(v) || v < min) throw invalidConfig(`${name} musí byť celé číslo od ${min}, nie ${v}`);
+    if (!Number.isInteger(v) || v < min || v > max) throw invalidConfig(`${name} musí byť celé číslo od ${min} do ${max}, nie ${v}`);
     return v;
   };
   const fn = (name, def) => {
@@ -52,7 +52,8 @@ export function mailOptions(options = {}) {
     log: fn('log', (...a) => console.log('[mail]', ...a)),
     sendLimitPerHour: int('sendLimitPerHour', 40, 0),          // 0 = odosielanie vypnuté
     maxAttachmentBytes: int('maxAttachmentBytes', 20 * 1024 * 1024, 1),
-    idleCloseMs: int('idleCloseMs', 90 * 1000, 0),            // nečinné IMAP spojenie sa po tomto čase zavrie
+    // nečinné IMAP spojenie sa po tomto čase zavrie; setTimeout väčšie číslo ako 2^31-1 zmení na 1 ms
+    idleCloseMs: int('idleCloseMs', 90 * 1000, 0, 2 ** 31 - 1),
     maxConnections: int('maxConnections', Infinity, 1),       // najviac súčasne otvorených IMAP spojení
     setupHint: o.setupHint ? String(o.setupHint) : '',        // doplní chybu not_configured (kde zadať heslo)
     defaultAccount: o.defaultAccount ? String(o.defaultAccount).trim().toLowerCase() : '',
@@ -63,6 +64,7 @@ export function mailOptions(options = {}) {
 // Miesto sa drží od začiatku pripájania po zatvorenie spojenia; čakajúci ho dostanú v poradí, v akom prišli.
 // Keď niekto čaká, zavrie sa nečinné spojenie (účet, ktorý práve nič nerobí) hneď, nečaká sa na idleCloseMs.
 // Zlyhané pripojenie (zlé heslo, nedostupný server) miesto hneď uvoľní, ostatné schránky v rade pokračujú.
+// Po close() (Accounts.closeAll) sa nové spojenie už neotvorí: čakajúci aj ďalší dostanú chybu closed.
 export class ConnectionPool {
   constructor(max = Infinity) {
     this.max = max;
@@ -70,19 +72,21 @@ export class ConnectionPool {
     this.peak = 0;
     this.waiting = [];
     this.accounts = new Set();
+    this.closed = false;
   }
 
   get hasWaiters() { return this.waiting.length > 0; }
 
   // Vráti funkciu, ktorá miesto uvoľní (opakované volanie nič neurobí).
   acquire() {
+    if (this.closed) return Promise.reject(closedError());
     if (this.open < this.max) {
       this.open++;
       this.peak = Math.max(this.peak, this.open);
       return Promise.resolve(this.releaser());
     }
-    return new Promise(resolve => {
-      this.waiting.push(() => resolve(this.releaser()));
+    return new Promise((resolve, reject) => {
+      this.waiting.push({ grant: () => resolve(this.releaser()), reject });
       this.closeIdle();
     });
   }
@@ -93,9 +97,14 @@ export class ConnectionPool {
       if (done) return;
       done = true;
       const next = this.waiting.shift();
-      if (next) next(); // miesto prejde priamo na čakajúceho
+      if (next) next.grant(); // miesto prejde priamo na čakajúceho
       else this.open--;
     };
+  }
+
+  close() {
+    this.closed = true;
+    for (const w of this.waiting.splice(0)) w.reject(closedError());
   }
 
   // Zavrie najdlhšie nepoužité nečinné spojenie, aby sa uvoľnilo miesto pre čakajúceho.
@@ -107,6 +116,8 @@ export class ConnectionPool {
     idle?.close().catch(() => {});
   }
 }
+
+const closedError = () => new MailError('Účty sú zatvorené (closeAll), nové IMAP spojenie sa už neotvorí.', 'closed');
 
 // ---------- pomocné funkcie ----------
 
@@ -335,11 +346,13 @@ export class Account {
 
   // ----- režim prístupu -----
 
-  get access() { return this.acc.access === 'read' ? 'read' : 'full'; }
+  // Čokoľvek iné ako full (alebo chýbajúce access pri účte bez normalizeAccount) znamená len čítanie.
+  get access() { return this.acc.access === undefined || this.acc.access === null || this.acc.access === 'full' ? 'full' : 'read'; }
   get canSend() { return this.access === 'full' && !!this.acc.canSend; }
 
-  // Každá zmena v schránke (presun, príznaky, koncept, odoslanie) ide cez túto kontrolu, aby účet len na čítanie
-  // nebolo možné zmeniť ani priamym volaním metódy (knižnica), nielen cez MCP nástroj.
+  // Každá zmena v schránke (presun, príznaky, koncept, odoslanie) ide cez túto kontrolu v metódach triedy, takže
+  // účet len na čítanie nezmení ani knižnica, nielen MCP nástroj. Nie je to sandbox: getClient() a withClient()
+  // dávajú surové IMAP spojenie (ImapFlow) bez kontroly, sú interné a mimo tejto triedy sa nemajú používať.
   requireWrite(what) {
     if (this.access !== 'full') {
       throw new MailError(`[${this.id}] Schránka je len na čítanie (access: read), ${what} nie je povolené.`, 'read_only');
@@ -410,6 +423,7 @@ export class Account {
   // ----- IMAP spojenie -----
 
   async getClient() {
+    if (this.ctx.pool.closed) throw closedError();
     this.requirePassword();
     if (this.client && this.client.usable) { this.keepAlive(); return this.client; }
     if (!this.connecting) {
@@ -444,6 +458,11 @@ export class Account {
           throw new MailError(authFail
             ? `[${this.id}] Prihlásenie do IMAP zlyhalo, skontroluj meno a heslo v accounts.json.`
             : `[${this.id}] Nepodarilo sa pripojiť k IMAP serveru ${imap.host}: ${err.message}`, authFail ? 'imap_auth' : 'imap_unavailable');
+        }
+        if (this.ctx.pool.closed) { // closeAll počas pripájania: spojenie hneď zavrieť
+          try { await c.logout(); } catch { try { c.close(); } catch {} }
+          release();
+          throw closedError();
         }
         releases.set(c, release);
         this.client = c;
@@ -493,6 +512,7 @@ export class Account {
   async close() {
     clearTimeout(this.idleTimer);
     this.idleTimer = null;
+    if (this.connecting) await this.connecting.catch(() => {}); // práve otvárané spojenie zavrie tiež
     const c = this.client;
     this.client = null;
     if (c) {
@@ -1249,5 +1269,11 @@ export class Accounts {
       },
     };
   }
-  async closeAll() { await Promise.all(this.all().map(a => a.close().catch(() => {}))); }
+  // Koniec práce (napr. pri vypínaní): čakajúcim požiadavkám vráti chybu closed, zavrie všetky spojenia aj práve
+  // otvárané a nové už neotvorí (ani prebiehajúca operácia pri opakovaní). Inštancia sa potom už nedá použiť;
+  // na uvoľnenie spojení medzi behmi stačí idleCloseMs.
+  async closeAll() {
+    this.pool.close();
+    await Promise.all(this.all().map(a => a.close().catch(() => {})));
+  }
 }
