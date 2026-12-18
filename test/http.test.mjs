@@ -473,7 +473,9 @@ await section('[11] výber schránok: pripojenie vidí len zaškrtnuté schránk
     body: JSON.stringify({ redirect_uris: ['http://localhost/cb'], client_name: 'zlý\n[prihlásenie] FALOŠNÝ: povolené', token_endpoint_auth_method: 'none' }) });
   const clientId = await register();
   const page = await authorize(clientId, pkce());
-  check('prihlasovacia stránka ponúka obe schránky na výber', page.html.includes('value="ivan"') && page.html.includes('value="druhy"') && !/checked/.test(page.html));
+  check('prihlasovacia stránka ponúka obe schránky na výber, nič nie je zaškrtnuté',
+    page.html.includes('value="ivan"') && page.html.includes('value="druhy"') && !/ checked>/.test(page.html));
+  check('  a ponúka aj „Všetky schránky“', page.html.includes('name="all_accounts"') && page.html.includes('Všetky schránky (2)'));
 
   const none = await login(page.reqId, LOGIN_PASSWORD, { ip: '10.0.3.1', accounts: [] });
   check('bez vybranej schránky sa neprihlási (400, nepočíta sa ako pokus)', none.status === 400 && !none.code, JSON.stringify(none));
@@ -503,6 +505,19 @@ await section('[11] výber schránok: pripojenie vidí len zaškrtnuté schránk
   const lb = await tool(both.tokens.access_token, 'list_accounts');
   check('s oboma zaškrtnutými vidí obe, predvolená je prvá z konfigurácie',
     lb.data.accounts.map(a => a.id + (a.default ? '*' : '')).join(',') === 'ivan*,druhy', JSON.stringify(lb.data));
+
+  const all = await fullLogin(LOGIN_PASSWORD, { ip: '10.0.3.4', accounts: [], all: true });
+  const lall = await tool(all.tokens?.access_token, 'list_accounts');
+  check('„Všetky schránky“ bez jednotlivých políčok (bez JavaScriptu) dá prístup ku všetkým',
+    lall.data?.accounts?.map(a => a.id).join(',') === 'ivan,druhy', JSON.stringify(lall.data ?? all.login));
+
+  // token sa viaže na adresu schránky, nie na id (id sa môže zmeniť, napr. keď pribudne schránka s rovnakým začiatkom adresy)
+  const { readFileSync } = await import('node:fs');
+  const store = JSON.parse(readFileSync(process.env.DATA_DIR + '/oauth.json', 'utf8'));
+  const sha = t => crypto.createHash('sha256').update(t).digest('hex');
+  check('token nesie adresy vybraných schránok, nie id', JSON.stringify(store.access[sha(AT2)]?.accounts) === '["druhy@test.local"]'
+    && JSON.stringify(store.access[sha(all.tokens.access_token)]?.accounts) === '["ivan@test.local","druhy@test.local"]',
+  JSON.stringify(store.access[sha(AT2)]?.accounts));
 });
 
 await section('[10] globálny limit 10 chybných pokusov; zapamätané zariadenie má vlastný limit', async () => {

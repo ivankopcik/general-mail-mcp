@@ -58,8 +58,7 @@ function normalizeAccount(raw, index) {
   if (!raw || typeof raw !== 'object') fail(`${where}: neplatný záznam`);
   const email = String(raw.email || raw.imap?.user || '').trim().toLowerCase();
   if (!email) fail(`${where}: chýba email`);
-  const id = String(raw.id || email.split('@')[0]).trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) fail(`${where}: id "${id}" smie obsahovať len a-z, 0-9, - a _`);
+  const id = String(raw.id || '').trim().toLowerCase(); // prázdne = odvodí sa z adresy (assignAccountIds)
 
   const imap = raw.imap || {};
   if (!imap.host) fail(`${where}: chýba imap.host`);
@@ -139,12 +138,43 @@ function loadAccounts() {
   }
   if (!Array.isArray(list) || !list.length) fail(`Nenašiel som žiadny účet. Vytvor ${file} (vzor: accounts.example.json).`);
   const accounts = list.map(normalizeAccount);
-  const ids = new Set();
-  for (const a of accounts) {
-    if (ids.has(a.id)) fail(`Duplicitné id účtu: ${a.id}`);
-    ids.add(a.id);
-  }
+  let ids;
+  try { ids = assignAccountIds(accounts); } catch (err) { fail(err.message); }
+  accounts.forEach((a, i) => { a.id = ids[i]; });
   return accounts;
+}
+
+const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+// Text -> id: malé písmená bez diakritiky, iné znaky ako a-z, 0-9, _ a - nahradí pomlčka (jan.novak -> jan-novak).
+const slug = s => String(s).normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase()
+  .replace(/[^a-z0-9_-]+/g, '-').replace(/-{2,}/g, '-').replace(/^[^a-z0-9]+/, '')
+  .slice(0, 64).replace(/-+$/, '');
+
+// Id účtov. Zadané id (v konfigurácii) musí byť platné a jedinečné. Inak sa odvodí z adresy: časť pred @
+// (jan.novak@firma.sk -> jan-novak); ak je obsadená, pridá sa doména (info@firma2.sk -> info-firma2-sk),
+// prípadne číslo. Odvodzuje sa v poradí zoznamu, takže schránka pridaná na koniec nezmení id tých, ktoré
+// v zozname už sú. Keby sa id predsa zmenilo (preusporiadanie, odobratá schránka), heslo z /setup aj prístup
+// pripojení sa viažu na adresu schránky (secrets.js, oauth.js), nie na id, takže neprejdú na inú schránku.
+export function assignAccountIds(list) {
+  const taken = new Set();
+  list.forEach((a, i) => {
+    if (!a.id) return;
+    if (!ID_RE.test(a.id)) throw new Error(`accounts.json[${i}]: id "${a.id}" smie obsahovať len a-z, 0-9, - a _ (najviac 64 znakov)`);
+    if (taken.has(a.id)) throw new Error(`Duplicitné id účtu: ${a.id}`);
+    taken.add(a.id);
+  });
+  return list.map(a => {
+    if (a.id) return a.id;
+    const at = a.email.lastIndexOf('@');
+    const local = at > 0 ? a.email.slice(0, at) : a.email;
+    let id = slug(local) || 'ucet';
+    if (taken.has(id) && at > 0) id = slug(`${local}-${a.email.slice(at + 1)}`) || id;
+    const base = id.slice(0, 60).replace(/-+$/, '');
+    for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+    taken.add(id);
+    return id;
+  });
 }
 
 const publicUrl = req('PUBLIC_URL').replace(/\/+$/, '');
@@ -152,8 +182,10 @@ const loginPassword = req('LOGIN_PASSWORD');
 if (loginPassword.length < 12) fail('LOGIN_PASSWORD musí mať aspoň 12 znakov');
 
 const accounts = loadAccounts();
-const defaultAccount = opt('DEFAULT_ACCOUNT', accounts[0].id);
-if (!accounts.some(a => a.id === defaultAccount)) fail(`DEFAULT_ACCOUNT "${defaultAccount}" nie je v zozname účtov`);
+// predvolený účet: id alebo adresa (id môže byť odvodené z adresy)
+const defaultRaw = opt('DEFAULT_ACCOUNT', accounts[0].id).toLowerCase();
+const defaultAccount = accounts.find(a => a.id === defaultRaw || a.email === defaultRaw)?.id;
+if (!defaultAccount) fail(`DEFAULT_ACCOUNT "${defaultRaw}" nie je v zozname účtov`);
 
 export const config = {
   port: num('PORT', 3000, { max: 65535, int: true }),

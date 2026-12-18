@@ -296,8 +296,9 @@ export class OwnerOAuthProvider {
 
     const clientName = this.store.data.clients[pending.clientId]?.client_name || 'Claude';
     // Schránky, ku ktorým bude mať toto pripojenie prístup (zaškrtávanie na prihlasovacej stránke).
+    // „Všetky schránky“ (all_accounts) platí aj bez JavaScriptu, ktorý inak len zaškrtne všetky políčka.
     const known = new Set(config.accounts.map(a => a.id));
-    const raw = req.body?.accounts;
+    const raw = req.body?.all_accounts === '1' ? [...known] : req.body?.accounts;
     const selected = [...new Set((Array.isArray(raw) ? raw : raw ? [raw] : []).map(String))];
     const page = (status, error) => res.status(status).type('html').send(loginPage({ reqId, clientName, error, selected }));
     // prázdne heslo ani chýbajúci výber nie sú pokusy o uhádnutie, nepočítajú sa
@@ -329,7 +330,8 @@ export class OwnerOAuthProvider {
       redirectUri: params.redirectUri,
       resource: params.resource?.href,
       scopes: params.scopes?.length ? params.scopes : SCOPES,
-      accounts: selected, // id účtov, ku ktorým má pripojenie prístup
+      // adresy schránok, ku ktorým má pripojenie prístup: id účtu sa môže zmeniť (config.js), adresa nie
+      accounts: selected.map(id => config.accounts.find(a => a.id === id).email),
       expires: Date.now() + CODE_TTL_MS,
     });
     back.searchParams.set('code', code);
@@ -387,7 +389,8 @@ export class OwnerOAuthProvider {
   }
 
   // Volajúci musí tesne predtým zavolať store.reload() (bez await medzi tým), aby sa neprepísali zmeny iného procesu.
-  // accounts: id povolených účtov; chýba len pri tokenoch spred zavedenia výberu (tie majú prístup ku všetkým).
+  // accounts: adresy povolených schránok (staršie tokeny id účtov); chýba len pri tokenoch spred zavedenia výberu
+  // (tie majú prístup ku všetkým).
   issue(clientId, scopes, resource, accounts) {
     // najprv poznačiť použitie: pri obnove už starý refresh token nie je v súbore a prune by klienta zmazal
     this.store.touchClient(clientId);
@@ -489,19 +492,32 @@ button{flex:1;padding:12px;border-radius:9px;border:1px solid var(--line);backgr
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .err{color:var(--err);font-size:14px;margin:10px 0 0}
 .boxes{border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin:0 0 16px}.boxes legend{font-size:14px;padding:0 4px}
-.chk{display:flex;gap:8px;align-items:center;margin:6px 0;font-size:15px}`;
+.chk{display:flex;gap:8px;align-items:center;margin:6px 0;font-size:15px}
+.chk.all{font-weight:600;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.list{max-height:45vh;overflow-y:auto}`;
 
 function loginPage({ reqId, clientName, error, selected = [] }) {
   // heslo k schránke sa overuje pri predvolenom účte (server.js: accounts.get())
   const loginAccount = config.accounts.find(a => a.id === config.defaultAccount) || config.accounts[0];
+  const many = config.accounts.length > 1;
+  const allChecked = config.accounts.every(a => selected.includes(a.id));
   return `<!doctype html><html lang="sk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(config.serverName)} – prihlásenie</title><style>${css}</style></head><body>
 <form class="card" method="post" action="/oauth/login">
 <h1>${escapeHtml(config.serverName)}</h1>
 <p>${escapeHtml(clientName)} žiada prístup k e-mailu. V zaškrtnutých schránkach bude môcť čítať maily, presúvať ich do archívu alebo koša, ukladať koncepty a odosielať maily.</p>
 <fieldset class="boxes"><legend>Prístup k schránkam</legend>
+${many ? `<label class="chk all"><input type="checkbox" id="all-accounts" name="all_accounts" value="1"${allChecked ? ' checked' : ''}> Všetky schránky (${config.accounts.length})</label>` : ''}
+<div class="list">
 ${config.accounts.map(a => `<label class="chk"><input type="checkbox" name="accounts" value="${escapeHtml(a.id)}"${selected.includes(a.id) ? ' checked' : ''}> ${escapeHtml(a.email)}</label>`).join('\n')}
-</fieldset>
+</div>
+</fieldset>${many ? `
+<script>(() => {
+  const all = document.getElementById('all-accounts');
+  const boxes = [...document.querySelectorAll('input[name=accounts]')];
+  all.addEventListener('change', () => boxes.forEach(b => { b.checked = all.checked; }));
+  boxes.forEach(b => b.addEventListener('change', () => { all.checked = boxes.every(x => x.checked); }));
+})();</script>` : ''}
 <p>Povoľ len vtedy, ak si pripojenie práve spustil ty sám.</p>
 <input type="hidden" name="req_id" value="${escapeHtml(reqId)}">
 <label for="pw">Heslo k schránke ${escapeHtml(loginAccount.email)}</label>

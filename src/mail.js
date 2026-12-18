@@ -201,8 +201,8 @@ export class Account {
   }
 
   // Heslá: z konfigurácie, inak zo stránky /setup.
-  imapPass() { return this.acc.imap.pass || getPassword(this.id, 'imap'); }
-  smtpPass() { return this.acc.smtp?.pass || getPassword(this.id, 'smtp') || this.imapPass(); }
+  imapPass() { return this.acc.imap.pass || getPassword(this.id, 'imap', this.acc.email); }
+  smtpPass() { return this.acc.smtp?.pass || getPassword(this.id, 'smtp', this.acc.email) || this.imapPass(); }
   hasPassword() { return !!this.imapPass(); }
 
   requirePassword() {
@@ -967,11 +967,12 @@ export class Accounts {
     return acc;
   }
   // Pohľad len na vybrané účty (pre pripojenie, ktoré má prístup len k niektorým schránkam).
+  // allowed: adresy schránok (tokeny od verzie 1.5), staršie tokeny majú id účtov.
   // Predvolený je config.defaultAccount, ak je medzi nimi, inak prvý povolený. Účty (a ich IMAP spojenia) sú zdieľané.
-  subset(ids) {
-    const allowed = new Set(ids);
-    const list = this.all().filter(a => allowed.has(a.id));
-    const defaultId = allowed.has(config.defaultAccount) ? config.defaultAccount : list[0]?.id;
+  subset(allowed) {
+    const set = new Set(allowed);
+    const list = this.all().filter(a => set.has(a.acc.email) || set.has(a.id));
+    const defaultId = list.some(a => a.id === config.defaultAccount) ? config.defaultAccount : list[0]?.id;
     return {
       defaultId,
       all: () => list,

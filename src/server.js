@@ -20,19 +20,21 @@ if (process.argv.includes('--revoke-all')) {
 
 const accounts = new Accounts(config.accounts);
 
-// Uloží overené heslo k schránke. Ak sa zmenilo oproti doterajšiemu (napr. po podozrení na únik),
-// odhlási všetky zariadenia (tokeny aj zapamätané zariadenia), aby staré heslo ani skôr vydané tokeny
-// už neotvorili prístup. Prvé zadanie hesla ani zadanie rovnakého hesla nikoho neodhlási.
-// Vráti true, ak sa zariadenia odhlásili.
+// Uloží overené heslo k schránke. Ak sa zmenilo heslo k predvolenej schránke (tým sa dá prihlásiť do konektora,
+// napr. po podozrení na únik), odhlási všetky zariadenia (tokeny aj zapamätané zariadenia), aby staré heslo
+// ani skôr vydané tokeny už neotvorili prístup. Heslá k ostatným schránkam na prihlásenie neslúžia, ich zmena
+// nikoho neodhlási (pri desiatkach schránok by sa inak odhlasovalo pri každej zmene hesla niektorého kolegu).
+// Prvé zadanie hesla ani zadanie rovnakého hesla nikoho neodhlási. Vráti true, ak sa zariadenia odhlásili.
 async function rememberMailboxPassword(acc, password, source) {
   const previous = acc.imapPass();
   const changed = !!previous && previous !== password;
+  const revoke = changed && acc.id === accounts.defaultId;
   // uloženie hesla a odhlásenie zariadení bez await medzi nimi: staré heslo prestane platiť v tom istom okamihu
-  setPasswords(acc.id, { imap: password });
-  if (changed) provider.revokeAll();
-  console.log(`[${source}] heslo k schránke ${acc.id} overené a uložené${changed ? ', zmenilo sa: všetky zariadenia odhlásené' : ''}`);
+  setPasswords(acc.id, { imap: password }, acc.acc.email);
+  if (revoke) provider.revokeAll();
+  console.log(`[${source}] heslo k schránke ${acc.id} overené a uložené${revoke ? ', zmenilo sa: všetky zariadenia odhlásené' : changed ? ', zmenilo sa' : ''}`);
   await acc.close().catch(() => {});
-  return changed;
+  return revoke;
 }
 
 // Prihlásenie Claude aj heslom k (predvolenej) schránke.

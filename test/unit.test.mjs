@@ -181,6 +181,69 @@ await section('[U9] výber schránok pre pripojenie: pohľad na účty a token',
   check('starší token bez výberu nemá obmedzenie (prístup ku všetkým)', (await p.verifyAccessToken(t2.access_token)).extra === undefined);
 });
 
+await section('[U13] id účtov z adries: bodky, rovnaký začiatok adresy, poradie', async () => {
+  const { assignAccountIds } = await import('../src/config.js');
+  const ids = list => assignAccountIds(list.map(x => (typeof x === 'string' ? { id: '', email: x } : x)));
+  const err = list => { try { ids(list); return null; } catch (e) { return e.message; } };
+  check('bodka a diakritika: jan.novak -> jan-novak, žofia.čierna -> zofia-cierna',
+    ids(['jan.novak@firma.sk', 'žofia.čierna@firma.sk']).join(',') === 'jan-novak,zofia-cierna');
+  check('rovnaký začiatok adresy: druhá schránka dostane doménu (server naštartuje)',
+    ids(['info@firma1.sk', 'info@firma2.sk']).join(',') === 'info,info-firma2-sk');
+  check('a ďalšia zhoda číslo', ids(['jan.novak@x.sk', 'jan-novak@x.sk', 'jan+novak@x.sk']).join(',') === 'jan-novak,jan-novak-x-sk,jan-novak-x-sk-2');
+  check('zadané id má prednosť, aj keď je v zozname neskôr', ids(['info@firma1.sk', { id: 'info', email: 'x@firma3.sk' }]).join(',') === 'info-firma1-sk,info');
+  const before = ['a.b@x.sk', 'info@x.sk', 'info@y.sk'];
+  check('schránka pridaná na koniec nezmení id existujúcich', ids([...before, 'info@z.sk', 'a.b@y.sk']).slice(0, 3).join() === ids(before).join());
+  const long = ids(['a'.repeat(80) + '@x.sk', 'a'.repeat(80) + '@y.sk']);
+  check('dlhá adresa: id najviac 64 znakov a jedinečné', long.every(i => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(i)) && long[0] !== long[1], long.join());
+  check('adresa bez písmen a číslic pred @', ids(['..@x.sk'])[0] === 'ucet');
+  check('neplatné zadané id sa odmietne', /id "jan\.novak"/.test(err([{ id: 'jan.novak', email: 'a@x.sk' }]) || ''));
+  check('dve rovnaké zadané id sa odmietnu', /Duplicitné id účtu: x/.test(err([{ id: 'x', email: 'a@x.sk' }, { id: 'x', email: 'b@x.sk' }]) || ''));
+});
+
+await section('[U14] heslo a prístup pripojenia sa viažu na adresu schránky, nie na id', async () => {
+  const { getPassword } = await import('../src/secrets.js');
+  setPasswords('u14', { imap: 'heslo-a' }, 'a@u14.sk');
+  check('heslo sa nájde podľa id a adresy', getPassword('u14', 'imap', 'a@u14.sk') === 'heslo-a');
+  check('to isté id s inou adresou heslo nedostane', getPassword('u14', 'imap', 'b@u14.sk') === '');
+  check('schránka so zmeneným id nájde heslo podľa adresy', getPassword('u14-nove', 'imap', 'a@u14.sk') === 'heslo-a');
+  setPasswords('u14-nove', { imap: 'heslo-a2' }, 'a@u14.sk');
+  check('uloženie pod novým id zmaže záznam pod starým', getPassword('u14', 'imap') === '' && getPassword('u14-nove', 'imap', 'a@u14.sk') === 'heslo-a2');
+  check('heslo uložené pred zavedením adresy platí ďalej pre svoje id', getPassword('ivan', 'imap', 'ivan@test.local') === GM.pass);
+
+  check('pripojenie s adresou schránky vidí len ju', accounts.subset(['druhy@test.local']).all().map(a => a.id).join() === 'druhy');
+  check('staršie tokeny s id účtov fungujú ďalej', accounts.subset(['druhy', 'ivan@test.local']).all().map(a => a.id).join() === 'ivan,druhy');
+  check('neznáma adresa nič nesprístupní', accounts.subset(['cudzi@test.local']).all().length === 0);
+});
+
+await section('[U15] popisy nástrojov: pri veľa schránkach zoznam len v list_accounts', async () => {
+  const { buildServer } = await import('../src/tools.js');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+  async function describe(accs) {
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await buildServer(accs).connect(st);
+    const c = new Client({ name: 'test', version: '1' });
+    await c.connect(ct);
+    const tools = (await c.listTools()).tools;
+    const instructions = c.getInstructions() || '';
+    await c.close();
+    return { descs: tools.map(t => t.inputSchema?.properties?.account?.description).filter(Boolean), instructions };
+  }
+  const two = await describe(accounts);
+  check('dve schránky: zoznam ostáva v popise parametra aj v inštrukciách',
+    two.descs.length > 5 && two.descs.every(d => d.includes('druhy')) && two.instructions.includes('druhy (druhy@test.local)'));
+
+  const team = n => new Accounts([config.accounts[0], ...Array.from({ length: n - 1 }, (_, i) => ({ ...config.accounts[1], id: 'kolega' + i, email: `kolega${i}@firma.sk` }))]);
+  const size = d => d.descs.join('').length + d.instructions.length;
+  const many = await describe(team(56));
+  const six = await describe(team(6));
+  check('56 schránok: parameter account bez zoznamu, odkáže na list_accounts',
+    many.descs.length > 5 && many.descs.every(d => !d.includes('kolega') && d.includes('list_accounts') && d.includes('Predvolený: ivan')), many.descs[0]);
+  check('  inštrukcie uvedú počet a predvolenú schránku, nie zoznam', many.instructions.includes('E-mailových účtov je 56')
+    && many.instructions.includes('ivan (ivan@test.local)') && !many.instructions.includes('kolega'));
+  check('  dĺžka popisov nerastie s počtom schránok (6 aj 56 rovnako)', Math.abs(size(many) - size(six)) <= 2, `${size(six)} / ${size(many)}`);
+});
+
 await section('[U10] expirovaný token: odmietne sa, ale log vie povedať, komu patril', async () => {
   const sha = s => crypto.createHash('sha256').update(s).digest('hex');
   const nowS = () => Math.floor(Date.now() / 1000);

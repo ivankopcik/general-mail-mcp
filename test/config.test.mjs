@@ -56,4 +56,16 @@ await section('[C3] ostatné povinné hodnoty', async () => {
   await fails('neplatný ACCOUNTS_JSON', { ...single, SETUP_TOKEN: 'abc', ACCOUNTS_JSON: '{nie json' }, /ACCOUNTS_JSON/);
 });
 
+await section('[C4] id účtov z adries', async () => {
+  const base = { ...single, SETUP_TOKEN: 'abc' };
+  const acc = (email, extra = {}) => ({ email, imap: { host: GM.host, port: GM.imapPort, secure: false, require_tls: false }, ...extra });
+  const json = list => JSON.stringify(list);
+  await starts('adresy s bodkou a s rovnakým začiatkom bez zadaného id naštartujú',
+    { ...base, ACCOUNTS_JSON: json([acc('jan.novak@firma1.sk'), acc('jan.novak@firma2.sk'), acc('info@firma1.sk')]) });
+  await starts('DEFAULT_ACCOUNT môže byť adresa', { ...base, ACCOUNTS_JSON: json([acc('a@x.sk'), acc('b.c@x.sk')]), DEFAULT_ACCOUNT: 'B.C@x.sk' });
+  await fails('dve rovnaké zadané id nenaštartujú', { ...base, ACCOUNTS_JSON: json([acc('a@x.sk', { id: 'x' }), acc('b@x.sk', { id: 'x' })]) }, /Duplicitné id účtu: x/);
+  await fails('neplatné zadané id nenaštartuje', { ...base, ACCOUNTS_JSON: json([acc('a@x.sk', { id: 'jan.novak' })]) }, /id "jan\.novak"/);
+  await fails('neznámy DEFAULT_ACCOUNT nenaštartuje', { ...base, ACCOUNTS_JSON: json([acc('a@x.sk')]), DEFAULT_ACCOUNT: 'z@x.sk' }, /DEFAULT_ACCOUNT/);
+});
+
 finish();

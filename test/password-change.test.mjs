@@ -1,8 +1,9 @@
 // Zmena hesla k schránke: server má uložené staré heslo (OLD_MAILBOX_PASSWORD), na IMAP platí nové (GM.pass).
 // MODE=setup: nové heslo sa zadá cez /setup. MODE=login: prihlásenie novým heslom (overí sa na IMAP).
 // V oboch prípadoch sa musia odhlásiť všetky zariadenia a staré heslo už nesmie otvoriť prístup.
+// Druhá schránka (druhy) má tiež uložené staré heslo: jeho zmena nikoho neodhlási (tým heslom sa neprihlasuje).
 
-import { GM, LOGIN_PASSWORD, OLD_MAILBOX_PASSWORD, check, section, finish, client } from './lib.mjs';
+import { GM, GM2, LOGIN_PASSWORD, OLD_MAILBOX_PASSWORD, check, section, finish, client } from './lib.mjs';
 
 const { BASE, MODE } = process.env;
 const { register, pkce, authorize, login, token, codeFor, exchange, fullLogin, tool, setup } = client(BASE);
@@ -67,5 +68,18 @@ await section('[P2] opätovné zadanie rovnakého hesla nikoho neodhlási', asyn
     body: new URLSearchParams({ token: 'zly-token', pw_ivan: GM.pass }) });
   check('/setup so zlým SETUP_TOKEN -> 404', bad.status === 404);
 });
+
+if (MODE === 'setup') {
+  await section('[P3] zmena hesla k inej ako predvolenej schránke nikoho neodhlási', async () => {
+    const s = await fullLogin(LOGIN_PASSWORD, { ip: '10.1.0.7' });
+    const before = await tool(s.tokens.access_token, 'list_emails', { account: 'druhy', limit: 1 });
+    check('so starým heslom druhá schránka nefunguje', before.isError && before.data.error === 'imap_auth', JSON.stringify(before.data));
+    const r = await setup({ pw_druhy: GM2.pass });
+    check('/setup uloží nové heslo k druhej schránke bez odhlásenia', r.status === 200 && /Uložené/.test(r.html) && !/odhlásil/.test(r.html), r.html.slice(0, 300));
+    check('existujúci token ďalej funguje', (await tool(s.tokens.access_token, 'list_accounts')).httpStatus === 200);
+    const after = await tool(s.tokens.access_token, 'list_emails', { account: 'druhy', limit: 1 });
+    check('druhá schránka funguje s novým heslom', !after.isError, JSON.stringify(after.data).slice(0, 200));
+  });
+}
 
 finish();

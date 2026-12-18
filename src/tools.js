@@ -39,20 +39,30 @@ const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true,
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const SEND = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
+const INLINE_ACCOUNTS_MAX = 5;
+
 const log = (...a) => { if (config.logLevel !== 'silent') console.log(...a); };
 const logSafe = (v, max = 60) => String(v ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, max);
 
 // client: označenie pripojenia do logu, napr. "ChatGPT(ab12cd)"
 export function buildServer(accounts, { client = '?' } = {}) {
-  const accountIds = accounts.all().map(a => a.id);
-  const account = z.string().optional()
-    .describe(`Účet (id alebo e-mail). Dostupné: ${accountIds.join(', ')}. Predvolený: ${accounts.defaultId}`);
+  const list = accounts.all();
+  // Pri niekoľkých účtoch je ich zoznam priamo v popise. Pri desiatkach by sa opakoval v parametri account
+  // každého nástroja (tisíce tokenov v každom rozhovore), vtedy ho vráti list_accounts.
+  const inline = list.length <= INLINE_ACCOUNTS_MAX;
+  const def = list.find(a => a.id === accounts.defaultId);
+  const account = z.string().optional().describe(inline
+    ? `Účet (id alebo e-mail). Dostupné: ${list.map(a => a.id).join(', ')}. Predvolený: ${accounts.defaultId}`
+    : `Účet (id alebo e-mail, zoznam vráti list_accounts). Predvolený: ${accounts.defaultId}`);
   const pick = a => accounts.get(a);
 
   const server = new McpServer(
-    { name: 'fbc-mail', version: '1.4.0', title: config.serverName },
+    { name: 'fbc-mail', version: '1.5.0', title: config.serverName },
     {
-      instructions: `E-mailové účty: ${accounts.all().map(a => `${a.id} (${a.acc.email})`).join(', ')}. `
+      instructions: (inline
+        ? `E-mailové účty: ${list.map(a => `${a.id} (${a.acc.email})`).join(', ')}. `
+        : `E-mailových účtov je ${list.length}, zoznam (id, adresa, meno) vráti list_accounts. `
+          + `Predvolený: ${accounts.defaultId}${def ? ` (${def.acc.email})` : ''}. `)
         + 'Čítanie mail nikdy neoznačí ako prečítaný. ID mailu je IMAP UID platné len v rámci účtu a priečinka '
         + 'a pri presune (archivácia, kôš) sa zmení. Na mail nájdený skôr sa spoľahlivo odkážeš cez message_id '
         + '(get_email a forward_email: message_id, save_draft a send_email: reply_to_message_id). '

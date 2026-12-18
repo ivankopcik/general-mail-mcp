@@ -94,10 +94,11 @@ export function client(base) {
   }
 
   // ip ide do X-Forwarded-For (server dôveruje 1 proxy), aby sa dali skúšať rôzne adresy
-  // accounts: zaškrtnuté schránky (predvolene všetky)
-  async function login(reqId, password, { ip = '10.0.0.1', cookie, accounts = ['ivan', 'druhy'] } = {}) {
+  // accounts: zaškrtnuté schránky (predvolene všetky), all: zaškrtnuté „Všetky schránky“
+  async function login(reqId, password, { ip = '10.0.0.1', cookie, accounts = ['ivan', 'druhy'], all = false } = {}) {
     const body = new URLSearchParams({ req_id: reqId ?? '', password: password ?? '', action: 'allow' });
     for (const a of accounts) body.append('accounts', a);
+    if (all) body.append('all_accounts', '1');
     const r = await fetch(base + '/oauth/login', {
       method: 'POST', redirect: 'manual',
       headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': ip, ...(cookie ? { cookie } : {}) },

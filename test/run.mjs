@@ -132,10 +132,13 @@ try {
   ];
   results.push(['http', await withServer({ name: 'http', port: 3999, extraEnv: { LOG_LEVEL: 'info' }, logChecks }, env => runNode('http.test.mjs', env))]);
 
+  // druhá schránka bez hesla v konfigurácii, so starým heslom uloženým z /setup (zmena hesla k nej nikoho neodhlási)
+  const pwAccounts = JSON.parse(serverEnv({ port: 0, dataDir: '' }).ACCOUNTS_JSON);
+  delete pwAccounts[1].imap.password;
   for (const mode of ['setup', 'login']) {
     console.log(`\n=== Zmena hesla k schránke (${mode}) ===`);
-    const seedSecrets = { accounts: { ivan: { imap: OLD_MAILBOX_PASSWORD } } };
-    results.push([`zmena hesla (${mode})`, await withServer({ name: 'pw-' + mode, port: 3996, seedSecrets },
+    const seedSecrets = { accounts: { ivan: { imap: OLD_MAILBOX_PASSWORD }, druhy: { imap: 'StareHesloDruheho-1' } } };
+    results.push([`zmena hesla (${mode})`, await withServer({ name: 'pw-' + mode, port: 3996, seedSecrets, extraEnv: { ACCOUNTS_JSON: JSON.stringify(pwAccounts) } },
       env => runNode('password-change.test.mjs', { ...env, MODE: mode }))]);
   }
 } catch (err) {

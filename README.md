@@ -9,7 +9,7 @@ Vzdialený MCP server pre IMAP/SMTP e-mailové účty s OAuth prihlásením, pri
 - `archive_emails`, `trash_emails`, `move_emails`, `mark_emails` – natrvalo nemaže nič
 - `save_draft`, `send_email` (nový, odpoveď, odpoveď všetkým), `forward_email`, `send_draft`
 - mail sa dá zadať cez `id` (platí v priečinku) alebo `message_id`, ktoré sa pri presune (napr. archivácii) nemení
-- viac účtov naraz, odoslané maily sa ukladajú do Odoslaných
+- viac účtov naraz (aj desiatky; `id` účtu sa odvodí z adresy, ak nie je zadané), pri pripojení sa zaškrtnú schránky, ku ktorým bude mať prístup; odoslané maily sa ukladajú do Odoslaných
 - prihlásenie heslom ku schránke (overí sa priamo na IMAP serveri), limit odoslaných mailov za hodinu
 
 ## Spustenie
@@ -23,6 +23,8 @@ node --env-file=.env src/server.js
 Heslo ku schránke sa zadáva na `https://<PUBLIC_URL>/setup?token=<SETUP_TOKEN>`, nie v kóde ani v gite.
 
 V Claude: Settings → Connectors → Add custom connector → `https://<PUBLIC_URL>/mcp`.
+
+Gmail: `imap.gmail.com` (993) a `smtp.gmail.com` (465), heslo aplikácie (vyžaduje dvojstupňové overenie) a `"save_sent": false` (Gmail ukladá odoslané sám).
 
 ## Testy
 
