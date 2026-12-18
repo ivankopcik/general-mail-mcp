@@ -1,0 +1,28 @@
+// Nasadenie na Cloudflare (Workers + Containers). Postup: cloudflare/README.md
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "general-mail-mcp",
+  "main": "cloudflare/worker.js",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  "preview_urls": false,
+  // Bez záznamu URL: odkaz na /setup obsahuje SETUP_TOKEN. Výpisy servera (console.log) ostávajú.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
+  "vars": {
+    // Kde beží server a leží stav. Po prvom nasadení nemeniť: iná lokalita = iný, prázdny stav.
+    "JURISDICTION": "eu",
+    "SERVER_NAME": "FBC Mail",
+    // Verejná adresa bez /mcp. Iný účet alebo vlastná doména = zmeniť.
+    "PUBLIC_URL": "https://general-mail-mcp.broad-smoke-9168.workers.dev"
+  },
+  // LOGIN_PASSWORD, SETUP_TOKEN a ACCOUNTS_JSON sa zadávajú ako secrets v Cloudflare, nikdy nie sem
+  "containers": [
+    {
+      "class_name": "MailServer",
+      "scheduling_policy": "durable_object",
+      "images": { "app": { "dockerfile": "./cloudflare/Dockerfile", "build_context": "." } }
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "MAIL_SERVER", "class_name": "MailServer" }] },
+  "exports": { "MailServer": { "type": "durable-object", "storage": "sqlite" } }
+}

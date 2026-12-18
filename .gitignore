@@ -6,3 +6,5 @@ data/
 accounts.json
 bundle.tgz
 *.log
+.dev.vars*
+.wrangler/

@@ -64,3 +64,5 @@ Potrebuje Docker: testy spustia testovací poštový server [GreenMail](https://
 ## Nasadenie
 
 Produkčne beží ako Docker projekt (`node:22`) za Traefikom. Kód nie je v image: kontajner si pri štarte stiahne tento repozitár z gitu (`deploy/start.sh`: git pull vetvy `main`, `npm ci` pri zmene lockfile, štart servera). Nová verzia = `git push` do `main` a reštart kontajnera. Vzor konfigurácie je v `deploy/docker-compose.example.yml`; skutočná konfigurácia a tajné hodnoty v repozitári nie sú.
+
+Nasadenie na Cloudflare (Workers + Containers): `cloudflare/README.md`.
