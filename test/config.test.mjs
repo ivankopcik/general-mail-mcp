@@ -68,4 +68,11 @@ await section('[C4] id účtov z adries', async () => {
   await fails('neznámy DEFAULT_ACCOUNT nenaštartuje', { ...base, ACCOUNTS_JSON: json([acc('a@x.sk')]), DEFAULT_ACCOUNT: 'z@x.sk' }, /DEFAULT_ACCOUNT/);
 });
 
+await section('[C5] režim prístupu ku schránke (access)', async () => {
+  const base = { ...single, SETUP_TOKEN: 'abc' };
+  const acc = extra => JSON.stringify([{ email: 'a@x.sk', imap: { host: GM.host, port: GM.imapPort, secure: false, require_tls: false }, ...extra }]);
+  await starts('access: "read" naštartuje', { ...base, ACCOUNTS_JSON: acc({ access: 'read' }) });
+  await fails('neplatný access nenaštartuje', { ...base, ACCOUNTS_JSON: acc({ access: 'zapis' }) }, /access musí byť "full" alebo "read"/);
+});
+
 finish();

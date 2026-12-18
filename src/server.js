@@ -7,7 +7,7 @@ import { config } from './config.js';
 import crypto from 'node:crypto';
 import { OwnerOAuthProvider, messagePage, renderPage, escapeHtml } from './oauth.js';
 import { setPasswords } from './secrets.js';
-import { Accounts } from './mail.js';
+import { serverAccounts } from './server-accounts.js';
 import { buildServer } from './tools.js';
 
 const provider = new OwnerOAuthProvider();
@@ -18,7 +18,7 @@ if (process.argv.includes('--revoke-all')) {
   process.exit(0);
 }
 
-const accounts = new Accounts(config.accounts);
+const accounts = serverAccounts();
 
 // Uloží overené heslo k schránke. Ak sa zmenilo heslo k predvolenej schránke (tým sa dá prihlásiť do konektora,
 // napr. po podozrení na únik), odhlási všetky zariadenia (tokeny aj zapamätané zariadenia), aby staré heslo

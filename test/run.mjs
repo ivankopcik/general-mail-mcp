@@ -96,6 +96,9 @@ try {
   console.log('\n=== Konfigurácia ===');
   results.push(['konfigurácia', runNode('config.test.mjs', { ...process.env, TEST_TMP: tmp })]);
 
+  console.log('\n=== Knižnica (bez servera a jeho premenných prostredia) ===');
+  results.push(['knižnica', runNode('library.test.mjs', { PATH: process.env.PATH, HOME: process.env.HOME })]);
+
   console.log('\n=== Testy nad triedami (Account, OAuth) ===');
   {
     const dataDir = path.join(tmp, 'unit');

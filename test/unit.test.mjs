@@ -6,11 +6,12 @@ import { GM, check, section, finish } from './lib.mjs';
 
 const { config } = await import('../src/config.js');
 const { Accounts, Account } = await import('../src/mail.js');
+const { serverAccounts } = await import('../src/server-accounts.js');
 const { OwnerOAuthProvider } = await import('../src/oauth.js');
 const { setPasswords } = await import('../src/secrets.js');
 
 setPasswords('ivan', { imap: GM.pass });
-const accounts = new Accounts(config.accounts);
+const accounts = serverAccounts();
 const acc = accounts.get();
 
 // Dočasne „odoberie“ klientovi schopnosti servera (GreenMail má UIDPLUS aj MOVE) a potom ich vráti.
@@ -36,9 +37,9 @@ await section('[U1] spojenie sa nezavrie počas bežiacej operácie', async () =
 });
 
 await section('[U2] hodinový limit odosielania pri súbežných odoslaniach', async () => {
-  const orig = config.sendLimitPerHour;
+  const orig = acc.ctx.sendLimitPerHour;
   try {
-    config.sendLimitPerHour = 2;
+    acc.ctx.sendLimitPerHour = 2;
     acc.sendLog = [];
     const results = await Promise.allSettled(Array.from({ length: 5 }, (_, i) =>
       acc.deliver({ to: ['limit@test.local'], subject: 'limit ' + i, text: 'x' })));
@@ -53,7 +54,7 @@ await section('[U2] hodinový limit odosielania pri súbežných odoslaniach', a
     acc._transport = realTransport;
     check('pri chybe SMTP sa rezervácia v limite uvoľní', err.code === 'send_failed' && acc.sendLog.length === 0, `${err.code} ${acc.sendLog.length}`);
   } finally {
-    config.sendLimitPerHour = orig;
+    acc.ctx.sendLimitPerHour = orig;
     acc.sendLog = [];
   }
 });
@@ -94,7 +95,7 @@ await section('[U5b] server bez MOVE, ale s UIDPLUS (napr. Courier): presun cez 
 
 await section('[U8] povinné STARTTLS: bez šifrovania sa heslo nepošle', async () => {
   // GreenMail neponúka STARTTLS -> s require_tls sa spojenie musí odmietnuť (inak by heslo išlo nešifrovane)
-  const strict = new Account({ ...acc.acc, imap: { ...acc.acc.imap, requireTls: true }, smtp: { ...acc.acc.smtp, requireTls: true } });
+  const strict = new Account({ ...acc.acc, imap: { ...acc.acc.imap, requireTls: true }, smtp: { ...acc.acc.smtp, requireTls: true } }, acc.ctx);
   const e1 = await strict.getClient().catch(e => e);
   check('IMAP bez STARTTLS sa odmietne', e1 instanceof Error && !strict.client, e1?.message);
   const t = await strict.testCredentials(GM.pass);
@@ -259,6 +260,42 @@ await section('[U15] popisy nástrojov: pri veľa schránkach zoznam len v list_
   check('  inštrukcie uvedú počet a predvolenú schránku, nie zoznam', many.instructions.includes('E-mailových účtov je 56')
     && many.instructions.includes('ivan (ivan@test.local)') && !many.instructions.includes('kolega'));
   check('  dĺžka popisov nerastie s počtom schránok (6 aj 56 rovnako)', Math.abs(size(many) - size(six)) <= 2, `${size(six)} / ${size(many)}`);
+});
+
+await section('[U16] server: schránka len na čítanie (access: read) cez MCP nástroje', async () => {
+  const { buildServer } = await import('../src/tools.js');
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+  // druhá schránka ešte raz, len na čítanie (rovnaké prihlásenie do GreenMail)
+  const withReader = serverAccounts([...config.accounts, { ...config.accounts[1], id: 'citac', email: 'citac@test.local', access: 'read', canSend: false }]);
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await buildServer(withReader).connect(st);
+  const c = new Client({ name: 'test', version: '1' });
+  await c.connect(ct);
+  const call = async (name, args) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { isError: !!r.isError, data: JSON.parse(r.content[0].text) };
+  };
+  const list = (await call('list_accounts', {})).data.accounts;
+  const reader = list.find(a => a.id === 'citac');
+  check('list_accounts: access read, can_send false; ostatné full', reader?.access === 'read' && reader.can_send === false
+    && list.filter(a => a.id !== 'citac').every(a => a.access === 'full'), JSON.stringify(list));
+  const m = await withReader.get('druhy').withClient(cl => cl.append('INBOX', 'From: a@test.local\r\nSubject: u16\r\n\r\nx', []));
+  const read = await call('list_emails', { account: 'citac', limit: 5 });
+  check('čítanie funguje', !read.isError && read.data.emails.some(e => e.id === m.uid), JSON.stringify(read.data).slice(0, 300));
+  for (const [tool, args] of [
+    ['archive_emails', { ids: [m.uid] }], ['trash_emails', { ids: [m.uid] }], ['move_emails', { ids: [m.uid], destination: 'Archive' }],
+    ['mark_emails', { ids: [m.uid], read: true }], ['save_draft', { body: 'x', to: ['a@test.local'] }],
+    ['send_email', { body: 'x', to: ['a@test.local'], subject: 's' }], ['forward_email', { id: m.uid, to: ['a@test.local'] }],
+    ['send_draft', { id: 1 }],
+  ]) {
+    const r = await call(tool, { account: 'citac', ...args });
+    check(`${tool} -> read_only`, r.isError && r.data.error === 'read_only', JSON.stringify(r.data));
+  }
+  const still = await withReader.get('druhy').withMailbox('INBOX', {}, async cl => (await cl.search({ uid: String(m.uid) }, { uid: true })) || []);
+  check('mail ostal v INBOX', still.length === 1);
+  await c.close();
+  await withReader.closeAll();
 });
 
 await section('[U10] expirovaný token: odmietne sa, ale log vie povedať, komu patril', async () => {

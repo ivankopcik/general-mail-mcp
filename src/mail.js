@@ -1,6 +1,10 @@
 // Prístup k jednému e-mailovému účtu: IMAP (čítanie, presúvanie, koncepty) a SMTP (odosielanie).
 // Čítanie vždy cez EXAMINE (read-only) a BODY.PEEK, takže otvorenie mailu ho NIKDY neoznačí ako prečítaný.
 // Server natrvalo nemaže (len presun do koša). Jedinou výnimkou je koncept, ktorý sa práve odoslal.
+// Účet s access "read" do schránky nič nezapíše: zmeny a odosielanie odmietne s kódom read_only.
+//
+// Modul nečíta konfiguráciu ani premenné prostredia: nastavenia (heslá, log, limity) dostane Accounts v options.
+// Používa ho server (server-accounts.js) aj knižnica (lib.js).
 
 import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
@@ -8,8 +12,6 @@ import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import MailComposerModule from 'nodemailer/lib/mail-composer';
 import addressparserModule from 'nodemailer/lib/addressparser';
-import { config } from './config.js';
-import { getPassword } from './secrets.js';
 import { MailError } from './errors.js';
 import { readAttachment } from './attachments.js';
 
@@ -23,11 +25,93 @@ const RECENT_TEXT_SEARCH_DAYS = 365;                // hľadanie v texte bez sin
 // get_attachment sťahuje z IMAP len vybranú prílohu. Limity sú kvôli pamäti kontajnera (384 MB).
 const MAX_ATTACHMENT_PART_BYTES = 30 * 1024 * 1024; // veľkosť prílohy v maile (base64)
 const MAX_ATTACHMENT_BYTES = 23 * 1024 * 1024;      // veľkosť prílohy po dekódovaní
-const IDLE_CLOSE_MS = 90 * 1000;
+const FETCH_NEW_MAX = 200;
 
-const log = (...a) => { if (config.logLevel !== 'silent') console.log('[mail]', ...a); };
+// ---------- nastavenia ----------
+
+const invalidConfig = msg => new MailError(msg, 'invalid_config');
+
+// Nastavenia pre všetky účty jednej inštancie Accounts. Predvolené hodnoty zodpovedajú samostatnému serveru.
+// getPassword(accountId, kind, email) vracia heslo synchrónne (kind: imap alebo smtp), '' = nie je.
+// Heslo z konfigurácie účtu (imap.password) má prednosť.
+export function mailOptions(options = {}) {
+  const o = options || {};
+  const int = (name, def, min) => {
+    const v = o[name] ?? def;
+    if (v === Infinity && name === 'maxConnections') return v;
+    if (!Number.isInteger(v) || v < min) throw invalidConfig(`${name} musí byť celé číslo od ${min}, nie ${v}`);
+    return v;
+  };
+  const fn = (name, def) => {
+    const v = o[name] ?? def;
+    if (typeof v !== 'function') throw invalidConfig(`${name} musí byť funkcia`);
+    return v;
+  };
+  return {
+    getPassword: fn('getPassword', () => ''),
+    log: fn('log', (...a) => console.log('[mail]', ...a)),
+    sendLimitPerHour: int('sendLimitPerHour', 40, 0),          // 0 = odosielanie vypnuté
+    maxAttachmentBytes: int('maxAttachmentBytes', 20 * 1024 * 1024, 1),
+    idleCloseMs: int('idleCloseMs', 90 * 1000, 0),            // nečinné IMAP spojenie sa po tomto čase zavrie
+    maxConnections: int('maxConnections', Infinity, 1),       // najviac súčasne otvorených IMAP spojení
+    setupHint: o.setupHint ? String(o.setupHint) : '',        // doplní chybu not_configured (kde zadať heslo)
+    defaultAccount: o.defaultAccount ? String(o.defaultAccount).trim().toLowerCase() : '',
+  };
+}
+
+// Najviac max súčasne otvorených IMAP spojení pre všetky účty jednej inštancie Accounts (predvolene bez obmedzenia).
+// Miesto sa drží od začiatku pripájania po zatvorenie spojenia; čakajúci ho dostanú v poradí, v akom prišli.
+// Keď niekto čaká, zavrie sa nečinné spojenie (účet, ktorý práve nič nerobí) hneď, nečaká sa na idleCloseMs.
+// Zlyhané pripojenie (zlé heslo, nedostupný server) miesto hneď uvoľní, ostatné schránky v rade pokračujú.
+export class ConnectionPool {
+  constructor(max = Infinity) {
+    this.max = max;
+    this.open = 0;
+    this.peak = 0;
+    this.waiting = [];
+    this.accounts = new Set();
+  }
+
+  get hasWaiters() { return this.waiting.length > 0; }
+
+  // Vráti funkciu, ktorá miesto uvoľní (opakované volanie nič neurobí).
+  acquire() {
+    if (this.open < this.max) {
+      this.open++;
+      this.peak = Math.max(this.peak, this.open);
+      return Promise.resolve(this.releaser());
+    }
+    return new Promise(resolve => {
+      this.waiting.push(() => resolve(this.releaser()));
+      this.closeIdle();
+    });
+  }
+
+  releaser() {
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const next = this.waiting.shift();
+      if (next) next(); // miesto prejde priamo na čakajúceho
+      else this.open--;
+    };
+  }
+
+  // Zavrie najdlhšie nepoužité nečinné spojenie, aby sa uvoľnilo miesto pre čakajúceho.
+  closeIdle() {
+    let idle = null;
+    for (const a of this.accounts) {
+      if (a.client && a.busy === 0 && (!idle || a.lastUsed < idle.lastUsed)) idle = a;
+    }
+    idle?.close().catch(() => {});
+  }
+}
 
 // ---------- pomocné funkcie ----------
+
+// IMAP spojenie -> uvoľnenie jeho miesta vo fronte spojení
+const releases = new WeakMap();
 
 // Odkaz, ktorý otvorí mail v Apple Mail (macOS aj iOS): message://%3C<message-id>%3E
 export function mailUrl(messageId) {
@@ -146,6 +230,37 @@ function isConnectionError(err) {
     || /connection not available|socket|connection closed/i.test(err?.message || '');
 }
 
+// Hlavičky z textu hlavičky mailu (BODY.PEEK[HEADER.FIELDS (...)] alebo headerLines z mailparsera):
+// [[meno malými písmenami, hodnota bez zalomení], ...] v poradí, opakované hlavičky každá zvlášť.
+function headerEntries(text) {
+  return String(text || '').replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)
+    .map(line => {
+      const i = line.indexOf(':');
+      return i > 0 ? [line.slice(0, i).trim().toLowerCase(), line.slice(i + 1).trim()] : null;
+    })
+    .filter(Boolean);
+}
+
+const headerFirst = (entries, name) => entries.find(([k]) => k === name)?.[1] ?? null;
+
+// Message-ID z hodnoty hlavičky (References, In-Reply-To), v poradí, bez opakovaní
+const messageIds = v => [...new Set(String(v || '').match(/<[^<>\s]+>/g) || [])];
+
+// Hlavičky na triedenie pošty: hromadná a automatická pošta, Google skupina (List-Id), komu bol mail doručený.
+// Hodnoty tak, ako sú v maile (bez dekódovania =?…?=). Sťahujú sa bez tela mailu.
+const SORT_HEADERS = ['list-id', 'list-unsubscribe', 'auto-submitted', 'precedence', 'delivered-to', 'x-original-to', 'x-forwarded-to'];
+function sortHeaders(entries) {
+  return {
+    list_id: headerFirst(entries, 'list-id'),
+    list_unsubscribe: entries.some(([k]) => k === 'list-unsubscribe'),
+    auto_submitted: headerFirst(entries, 'auto-submitted'),
+    precedence: headerFirst(entries, 'precedence'),
+    delivered_to: entries.filter(([k]) => k === 'delivered-to').map(([, v]) => v),
+    x_original_to: headerFirst(entries, 'x-original-to'),
+    x_forwarded_to: headerFirst(entries, 'x-forwarded-to'),
+  };
+}
+
 function cleanList(v) {
   if (!v) return [];
   return (Array.isArray(v) ? v : String(v).split(/[,;]/)).map(s => String(s).trim()).filter(Boolean);
@@ -187,12 +302,16 @@ function quoteBlock(orig) {
 // ---------- jeden účet ----------
 
 export class Account {
-  constructor(acc) {
+  // acc: normalizovaný účet (account-config.js), ctx: nastavenia z mailOptions() a spoločná fronta spojení
+  constructor(acc, ctx) {
     this.acc = acc;
+    this.ctx = ctx || { ...mailOptions(), pool: new ConnectionPool() };
+    this.ctx.pool.accounts.add(this);
     this.client = null;
     this.connecting = null;
     this.idleTimer = null;
     this.busy = 0; // počet práve bežiacich operácií nad IMAP spojením
+    this.lastUsed = 0;
     this.special = null;
     this.lastError = null;
     this.sendLog = [];
@@ -200,14 +319,30 @@ export class Account {
     this._transportPass = null;
   }
 
-  // Heslá: z konfigurácie, inak zo stránky /setup.
-  imapPass() { return this.acc.imap.pass || getPassword(this.id, 'imap', this.acc.email); }
-  smtpPass() { return this.acc.smtp?.pass || getPassword(this.id, 'smtp', this.acc.email) || this.imapPass(); }
+  log(...a) { this.ctx.log(...a); }
+
+  // Heslá: z konfigurácie účtu, inak od getPassword (na serveri zo stránky /setup).
+  imapPass() { return this.acc.imap.pass || this.ctx.getPassword(this.id, 'imap', this.acc.email) || ''; }
+  smtpPass() { return this.acc.smtp?.pass || this.ctx.getPassword(this.id, 'smtp', this.acc.email) || this.imapPass(); }
   hasPassword() { return !!this.imapPass(); }
 
   requirePassword() {
     if (!this.hasPassword()) {
-      throw new MailError(`[${this.id}] Heslo k schránke ${this.acc.email} ešte nie je zadané. Otvor ${config.publicUrl}/setup`, 'not_configured');
+      const hint = this.ctx.setupHint ? ' ' + this.ctx.setupHint : '';
+      throw new MailError(`[${this.id}] Heslo k schránke ${this.acc.email} ešte nie je zadané.${hint}`, 'not_configured');
+    }
+  }
+
+  // ----- režim prístupu -----
+
+  get access() { return this.acc.access === 'read' ? 'read' : 'full'; }
+  get canSend() { return this.access === 'full' && !!this.acc.canSend; }
+
+  // Každá zmena v schránke (presun, príznaky, koncept, odoslanie) ide cez túto kontrolu, aby účet len na čítanie
+  // nebolo možné zmeniť ani priamym volaním metódy (knižnica), nielen cez MCP nástroj.
+  requireWrite(what) {
+    if (this.access !== 'full') {
+      throw new MailError(`[${this.id}] Schránka je len na čítanie (access: read), ${what} nie je povolené.`, 'read_only');
     }
   }
 
@@ -242,8 +377,10 @@ export class Account {
     });
     c.on('error', () => {});
     const out = { imap: 'ok', smtp: this.acc.smtp ? 'ok' : 'disabled' };
+    const release = await this.ctx.pool.acquire();
     try { await c.connect(); await c.logout(); }
-    catch (err) { out.imap = 'error'; out.imap_error = err.authenticationFailed ? 'nesprávne meno alebo heslo' : err.message; }
+    catch (err) { out.imap = 'error'; out.imap_error = err.authenticationFailed ? 'nesprávne meno alebo heslo' : err.message; try { c.close(); } catch {} }
+    finally { release(); }
     if (this.acc.smtp && out.imap === 'ok') {
       const t = nodemailer.createTransport({
         host: this.acc.smtp.host, port: this.acc.smtp.port, ...smtpTls(this.acc.smtp),
@@ -264,8 +401,9 @@ export class Account {
       email: this.acc.email,
       name: this.acc.name,
       configured: this.hasPassword(),
-      can_send: this.acc.canSend,
-      default: this.acc.id === config.defaultAccount,
+      access: this.access,
+      can_send: this.canSend,
+      default: this.acc.id === this.ctx.defaultAccount,
     };
   }
 
@@ -273,52 +411,72 @@ export class Account {
 
   async getClient() {
     this.requirePassword();
-    if (this.client && this.client.usable) { this.touch(); return this.client; }
+    if (this.client && this.client.usable) { this.keepAlive(); return this.client; }
     if (!this.connecting) {
       this.connecting = (async () => {
         const { imap } = this.acc;
-        const c = new ImapFlow({
-          host: imap.host,
-          port: imap.port,
-          ...imapTls(imap),
-          auth: { user: imap.user, pass: this.imapPass() },
-          tls: { rejectUnauthorized: imap.rejectUnauthorized },
-          logger: false,
-          disableAutoIdle: true,
-          connectionTimeout: 20000,
-          greetingTimeout: 15000,
-          socketTimeout: 120000,
-        });
-        c.on('error', err => { this.lastError = err.message; log(`[${this.id}] IMAP chyba:`, err.message); });
-        c.on('close', () => { if (this.client === c) this.client = null; });
+        // miesto vo fronte spojení (maxConnections) sa uvoľní pri zatvorení spojenia alebo pri neúspešnom pripojení
+        const release = await this.ctx.pool.acquire();
+        let c;
+        try {
+          c = new ImapFlow({
+            host: imap.host,
+            port: imap.port,
+            ...imapTls(imap),
+            auth: { user: imap.user, pass: this.imapPass() },
+            tls: { rejectUnauthorized: imap.rejectUnauthorized },
+            logger: false,
+            disableAutoIdle: true,
+            connectionTimeout: 20000,
+            greetingTimeout: 15000,
+            socketTimeout: 120000,
+          });
+        } catch (err) { release(); throw err; }
+        c.on('error', err => { this.lastError = err.message; this.log(`[${this.id}] IMAP chyba:`, err.message); });
+        c.on('close', () => { release(); if (this.client === c) this.client = null; });
         try {
           await c.connect();
         } catch (err) {
+          release();
+          try { c.close(); } catch {}
           this.lastError = err.message;
           const authFail = !!err.authenticationFailed || /auth|login|credentials/i.test(err.responseText || err.message || '');
           throw new MailError(authFail
             ? `[${this.id}] Prihlásenie do IMAP zlyhalo, skontroluj meno a heslo v accounts.json.`
             : `[${this.id}] Nepodarilo sa pripojiť k IMAP serveru ${imap.host}: ${err.message}`, authFail ? 'imap_auth' : 'imap_unavailable');
         }
+        releases.set(c, release);
         this.client = c;
         this.lastError = null;
-        log(`[${this.id}] pripojené k ${imap.host}`);
+        this.log(`[${this.id}] pripojené k ${imap.host}`);
         return c;
       })().finally(() => { this.connecting = null; });
     }
     const c = await this.connecting;
-    this.touch();
+    this.keepAlive();
     return c;
   }
 
-  // Spojenie sa zavrie po IDLE_CLOSE_MS nečinnosti. Kým beží nejaká operácia, časovač nebeží,
+  // Spojenie sa zavrie po idleCloseMs nečinnosti. Kým beží nejaká operácia, časovač nebeží,
   // aby sa spojenie nezavrelo uprostred dlhého čítania alebo presunu.
-  touch() {
+  keepAlive() {
     clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    if (this.busy > 0) return;
-    this.idleTimer = setTimeout(() => { if (!this.busy) this.close().catch(() => {}); }, IDLE_CLOSE_MS);
+    this.lastUsed = Date.now();
+    if (this.busy > 0 || !this.client) return;
+    this.idleTimer = setTimeout(() => { if (!this.busy) this.close().catch(() => {}); }, this.ctx.idleCloseMs);
     this.idleTimer.unref?.();
+  }
+
+  // Po skončení operácie: ak iný účet čaká na voľné spojenie (maxConnections), nečinné spojenie sa zavrie hneď.
+  touch() {
+    if (this.busy === 0 && this.client && this.ctx.pool.hasWaiters) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+      this.close().catch(() => {});
+      return;
+    }
+    this.keepAlive();
   }
 
   // Spustí fn s IMAP spojením a počas behu drží spojenie otvorené.
@@ -333,13 +491,20 @@ export class Account {
   }
 
   async close() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
     const c = this.client;
     this.client = null;
-    if (c) { try { await c.logout(); } catch { try { c.close(); } catch {} } }
+    if (c) {
+      try { await c.logout(); } catch { try { c.close(); } catch {} }
+      releases.get(c)?.(); // ak spojenie neohlásilo zatvorenie, miesto vo fronte uvoľní aj tak
+    }
   }
 
   // Spustí fn nad otvoreným priečinkom. Pri výpadku spojenia raz zopakuje (len ak retry).
+  // Zápis (readOnly: false, teda SELECT) účet len na čítanie nedovolí: otvára priečinky len cez EXAMINE.
   async withMailbox(path, { readOnly = true, retry = true } = {}, fn) {
+    if (!readOnly) this.requireWrite('zápis do priečinka');
     this.busy++;
     try {
       for (let attempt = 0; ; attempt++) {
@@ -397,9 +562,13 @@ export class Account {
       drafts: m.drafts || find(['\\Drafts'], ['INBOX.Drafts', 'Drafts', 'Koncepty']),
       sent: m.sent || find(['\\Sent'], ['INBOX.Sent', 'Sent', 'INBOX.Sent Messages', 'Sent Messages', 'Odoslané']),
       junk: find(['\\Junk'], ['INBOX.Junk', 'Junk', 'INBOX.spam', 'Spam']),
+      // Gmail: všetka pošta (prijatá aj odoslaná) v jednom priečinku, UID sa pri zmene štítku nemení
+      all: find(['\\All'], ['[Gmail]/All Mail', '[Google Mail]/All Mail']),
     };
   }
 
+  // Cesta k špeciálnemu priečinku: archive, trash, drafts, sent, junk, all (Gmail). Z konfigurácie účtu
+  // (mailboxes.*), inak podľa SPECIAL-USE alebo bežného názvu. Neexistujúci -> MailError mailbox_not_found.
   async specialMailbox(kind) {
     if (!this.special) await this.listMailboxes({ withCounts: false });
     const p = this.special?.[kind];
@@ -434,6 +603,79 @@ export class Account {
       in_reply_to: env.inReplyTo || null,
       mail_url: mailUrl(messageId),
     };
+  }
+
+  // Nové maily od posledného behu (synchronizácia, napr. znalostná báza z viacerých schránok).
+  // Volajúci si pre každý priečinok pamätá uid_validity a highest_uid a pri ďalšom behu ich pošle späť
+  // (uidValidity, afterUid). Vráti maily s UID > afterUid od najstaršieho, najviac limit (strop 200); has_more =
+  // ďalšie čakajú, zavolaj znova s afterUid = highest_uid. highest_uid môže byť vyšší ako id posledného mailu
+  // (keď už nič ďalšie nie je, ukazuje na koniec priečinka, aby sa preskočené maily, napr. staršie ako since,
+  // znova neprechádzali). Ak sa UIDVALIDITY zmenila alebo ju volajúci nepozná, staré UID neplatia: vráti
+  // uid_validity_changed: true a maily od začiatku priečinka (so since len doručené od toho dňa), volajúci ich
+  // deduplikuje podľa message_id. since sa použije vždy, keď je zadané. Len čítanie (EXAMINE, hlavičky bez tela),
+  // mail neoznačí ako prečítaný ani v účte s access full. Gmail (X-GM-EXT-1): aj thread_id, gm_msgid a labels.
+  async fetchNew({ mailbox = 'INBOX', uidValidity, afterUid = 0, limit = 100, since } = {}) {
+    limit = Math.max(1, Math.min(Number(limit) || 100, FETCH_NEW_MAX));
+    const empty = v => v === undefined || v === null || v === '';
+    const after = empty(afterUid) || afterUid === 0 || afterUid === '0' ? 0 : parseUid(afterUid);
+    if (after === null) throw new MailError(`Neplatné afterUid "${String(afterUid).slice(0, 50)}".`, 'invalid_argument');
+    const known = empty(uidValidity) ? null : parseUid(uidValidity);
+    if (!empty(uidValidity) && known === null) throw new MailError(`Neplatné uidValidity "${String(uidValidity).slice(0, 50)}".`, 'invalid_argument');
+    const sinceDate = toDate(since, 'since');
+
+    return this.withMailbox(mailbox, { readOnly: true }, async c => {
+      // stav priečinka z EXAMINE ešte pred hľadaním: mail doručený neskôr má UID >= uidNext a príde pri ďalšom behu
+      const validity = c.mailbox?.uidValidity != null ? Number(c.mailbox.uidValidity) : null;
+      const uidNext = Number(c.mailbox?.uidNext) || 0;
+      const changed = known === null || known !== validity;
+      const from = changed ? 0 : after;
+      const crit = {};
+      if (from > 0) crit.uid = `${from + 1}:*`;
+      if (sinceDate) crit.since = sinceDate;
+      if (!Object.keys(crit).length) crit.all = true;
+      // "n:*" vráti aj posledný mail, keď je n väčšie ako najvyššie UID, preto ešte filter
+      const uids = ((await c.search(crit, { uid: true })) || []).filter(u => u > from).sort((x, y) => x - y);
+      const page = uids.slice(0, limit);
+      const gmail = hasCapability(c, 'X-GM-EXT-1');
+      const emails = [];
+      if (page.length) {
+        for await (const m of c.fetch(page.join(','), {
+          uid: true, envelope: true, flags: true, internalDate: true, size: true, bodyStructure: true,
+          headers: ['references', 'in-reply-to', ...SORT_HEADERS], ...(gmail ? { threadId: true, labels: true } : {}),
+        }, { uid: true })) emails.push(this.syncItem(m, mailbox, gmail));
+      }
+      emails.sort((x, y) => x.id - y.id);
+      const hasMore = uids.length > page.length;
+      const last = page.length ? page[page.length - 1] : from;
+      return {
+        account: this.id,
+        mailbox,
+        uid_validity: validity,
+        uid_validity_changed: changed,
+        highest_uid: hasMore ? last : Math.max(last, uidNext - 1),
+        has_more: hasMore,
+        emails,
+      };
+    });
+  }
+
+  // Položka fetchNew: súhrn ako v listEmails, k tomu references, všetky príznaky, hlavičky na triedenie pošty
+  // (headers) a pri Gmaile vlákno a štítky. in_reply_to aj z hlavičky: niektoré servery ho v obálke nevracajú.
+  syncItem(m, mailbox, gmail) {
+    const entries = headerEntries(m.headers?.toString('utf8'));
+    const item = {
+      ...this.summarize(m, mailbox),
+      references: messageIds(headerFirst(entries, 'references')),
+      flags: [...(m.flags || [])],
+      headers: sortHeaders(entries),
+    };
+    if (!item.in_reply_to) item.in_reply_to = messageIds(headerFirst(entries, 'in-reply-to'))[0] || null;
+    if (gmail) {
+      item.thread_id = m.threadId ?? null;
+      item.gm_msgid = m.emailId ?? null;
+      item.labels = m.labels ? [...m.labels] : [];
+    }
+    return item;
   }
 
   async listEmails({ mailbox = 'INBOX', since, before, unread_only = false, from, to, subject, text, limit = 50, offset = 0 } = {}) {
@@ -513,6 +755,7 @@ export class Account {
           references: Array.isArray(parsed.references) ? parsed.references : (parsed.references ? [parsed.references] : []),
           is_bulk: !!(h.get('list') || h.get('list-unsubscribe') || h.get('list-id') || /bulk|list/i.test(headerValue(h, 'precedence') || '')),
           list_unsubscribe: listUnsubscribe(h),
+          headers: sortHeaders(headerEntries((parsed.headerLines || []).map(x => x.line).join('\n'))),
           body,
           body_truncated: bodyTruncated || truncatedSource,
           attachments: attachmentParts(meta.bodyStructure)
@@ -652,6 +895,7 @@ export class Account {
   // ----- zmeny (bez trvalého mazania) -----
 
   async moveEmails({ ids, mailbox = 'INBOX', destination }) {
+    this.requireWrite('presúvanie mailov');
     const uids = parseUidList(ids);
     if (!uids.length) throw new MailError('Zadaj aspoň jedno platné id.', 'invalid_argument');
     if (uids.length > 500) throw new MailError('Naraz najviac 500 mailov.', 'invalid_argument');
@@ -689,6 +933,7 @@ export class Account {
   }
 
   async markEmails({ ids, mailbox = 'INBOX', read, flagged, answered }) {
+    this.requireWrite('označovanie mailov');
     const uids = parseUidList(ids);
     if (!uids.length) throw new MailError('Zadaj aspoň jedno platné id.', 'invalid_argument');
     if (read === undefined && flagged === undefined && answered === undefined) throw new MailError('Zadaj read, flagged alebo answered.', 'invalid_argument');
@@ -741,7 +986,7 @@ export class Account {
       if (!a || !a.content_base64) throw new MailError(`Príloha ${i + 1} nemá content_base64.`, 'invalid_argument');
       const content = Buffer.from(String(a.content_base64), 'base64');
       total += content.length;
-      if (total > config.maxAttachmentBytes) throw new MailError('Prílohy sú príliš veľké.', 'invalid_argument');
+      if (total > this.ctx.maxAttachmentBytes) throw new MailError('Prílohy sú príliš veľké.', 'invalid_argument');
       return { filename: a.filename || `priloha-${i + 1}`, content, contentType: a.content_type || undefined };
     });
   }
@@ -754,6 +999,7 @@ export class Account {
 
   // Uloží koncept do Konceptov (Apple Mail ho zobrazí na Macu aj iPhone). Neodosiela.
   async saveDraft({ to, cc, bcc, subject, body, reply_to_id, reply_to_message_id, mailbox = 'INBOX', reply_all = false, signature = true, quote = false }) {
+    this.requireWrite('ukladanie konceptov');
     if (!body || !String(body).trim()) throw new MailError('Koncept nemá text.', 'invalid_argument');
     const drafts = await this.specialMailbox('drafts');
     let ctx = null;
@@ -780,14 +1026,15 @@ export class Account {
   // odoslaním (bez await medzi kontrolou a rezerváciou), takže súbežné odoslania limit neobídu.
   // Vráti rezerváciu, ktorú treba pri neúspechu uvoľniť cez releaseSendSlot().
   reserveSendSlot(recipientCount) {
+    this.requireWrite('odosielanie');
     this.requirePassword();
-    if (!this.acc.canSend) throw new MailError(`[${this.id}] Odosielanie nie je pre tento účet zapnuté (chýba smtp v accounts.json).`, 'send_disabled');
+    if (!this.canSend) throw new MailError(`[${this.id}] Odosielanie nie je pre tento účet zapnuté (chýba smtp v accounts.json).`, 'send_disabled');
     if (!recipientCount) throw new MailError('Chýba príjemca.', 'invalid_argument');
     if (recipientCount > 50) throw new MailError('Najviac 50 príjemcov na jeden mail.', 'invalid_argument');
     const hourAgo = Date.now() - 3600 * 1000;
     this.sendLog = this.sendLog.filter(t => t.at > hourAgo);
-    if (this.sendLog.length >= config.sendLimitPerHour) {
-      throw new MailError(`[${this.id}] Dosiahnutý limit ${config.sendLimitPerHour} odoslaných mailov za hodinu (SEND_LIMIT_PER_HOUR).`, 'rate_limited');
+    if (this.sendLog.length >= this.ctx.sendLimitPerHour) {
+      throw new MailError(`[${this.id}] Dosiahnutý limit ${this.ctx.sendLimitPerHour} odoslaných mailov za hodinu (SEND_LIMIT_PER_HOUR).`, 'rate_limited');
     }
     const slot = { at: Date.now() };
     this.sendLog.push(slot);
@@ -800,6 +1047,7 @@ export class Account {
   }
 
   async deliver(opts) {
+    this.requireWrite('odosielanie');
     const recipients = envelopeAddresses([...cleanList(opts.to), ...cleanList(opts.cc), ...cleanList(opts.bcc)]);
     const slot = this.reserveSendSlot(recipients.length);
     const messageId = opts.messageId || `<${crypto.randomUUID()}@${this.acc.email.split('@')[1]}>`;
@@ -814,7 +1062,7 @@ export class Account {
       throw new MailError(`[${this.id}] SMTP server mail neprijal: ${err.message}`, 'send_failed');
     }
     slot.at = Date.now();
-    log(`[${this.id}] odoslané ${messageId} -> ${recipients.length} príjemcov`);
+    this.log(`[${this.id}] odoslané ${messageId} -> ${recipients.length} príjemcov`);
 
     let savedTo = null;
     let saveError = null;
@@ -841,6 +1089,7 @@ export class Account {
   }
 
   async sendEmail({ to, cc, bcc, subject, body, html, reply_to_id, reply_to_message_id, mailbox = 'INBOX', reply_all = false, signature = true, quote = true, attachments }) {
+    this.requireWrite('odosielanie');
     if (!body || !String(body).trim()) throw new MailError('Mail nemá text.', 'invalid_argument');
     let ctx = null;
     if (reply_to_id || reply_to_message_id) ctx = await this.replyContext({ reply_to_id, reply_to_message_id, mailbox, reply_all, quote });
@@ -866,6 +1115,7 @@ export class Account {
   }
 
   async forwardEmail({ id, message_id, mailbox = 'INBOX', to, cc, bcc, note = '', include_attachments = true, signature = true }) {
+    this.requireWrite('preposielanie');
     const orig = await this.resolveOne({ id, message_id, mailbox }, { max_chars: 100000, withContent: include_attachments });
     const header = [
       '---------- Preposlaná správa ----------',
@@ -883,7 +1133,7 @@ export class Account {
         total += a.size || a.content?.length || 0;
         return { filename: a.filename, content: a.content, contentType: a.contentType, cid: a.cid || undefined };
       });
-      if (total > config.maxAttachmentBytes) throw new MailError('Prílohy pôvodného mailu sú príliš veľké na preposlanie.', 'invalid_argument');
+      if (total > this.ctx.maxAttachmentBytes) throw new MailError('Prílohy pôvodného mailu sú príliš veľké na preposlanie.', 'invalid_argument');
     }
     const subject = /^\s*(fwd?|pd)\s*:/i.test(orig.subject || '') ? orig.subject : 'Fwd: ' + (orig.subject || '');
     const result = await this.deliver({
@@ -897,6 +1147,7 @@ export class Account {
 
   // Odošle existujúci koncept z Konceptov a koncept potom odstráni (ako Apple Mail).
   async sendDraft({ id }) {
+    this.requireWrite('odosielanie konceptov');
     const uid = parseUid(id);
     if (!uid) throw new MailError('Zadaj platné id konceptu.', 'invalid_argument');
     const drafts = await this.specialMailbox('drafts');
@@ -953,14 +1204,26 @@ export class Account {
 
 // ---------- všetky účty ----------
 
+// list: normalizované účty (account-config.js: normalizeAccounts), options: pozri mailOptions().
+// Na serveri ich zostaví server-accounts.js z premenných prostredia, v knižnici createAccounts (lib.js).
 export class Accounts {
-  constructor(list) {
-    this.map = new Map(list.map(a => [a.id, new Account(a)]));
+  constructor(list, options = {}) {
+    if (!Array.isArray(list) || !list.length) throw invalidConfig('Zoznam účtov je prázdny.');
+    const ctx = mailOptions(options);
+    // predvolený účet: id alebo adresa, inak prvý v zozname
+    const wanted = ctx.defaultAccount;
+    const def = wanted ? list.find(a => a.id === wanted || a.email === wanted) : list[0];
+    if (!def) throw invalidConfig(`Predvolený účet "${wanted}" nie je v zozname účtov.`);
+    ctx.defaultAccount = def.id;
+    ctx.pool = new ConnectionPool(ctx.maxConnections);
+    this.options = ctx;
+    this.map = new Map(list.map(a => [a.id, new Account(a, ctx)]));
   }
-  get defaultId() { return config.defaultAccount; }
+  get defaultId() { return this.options.defaultAccount; }
+  get pool() { return this.options.pool; }
   all() { return [...this.map.values()]; }
   get(idOrEmail) {
-    if (!idOrEmail) return this.map.get(config.defaultAccount);
+    if (!idOrEmail) return this.map.get(this.defaultId);
     const key = String(idOrEmail).trim().toLowerCase();
     const acc = this.map.get(key) || this.all().find(a => a.acc.email === key);
     if (!acc) throw new MailError(`Účet "${idOrEmail}" neexistuje. Dostupné: ${[...this.map.keys()].join(', ')}`, 'unknown_account');
@@ -968,11 +1231,11 @@ export class Accounts {
   }
   // Pohľad len na vybrané účty (pre pripojenie, ktoré má prístup len k niektorým schránkam).
   // allowed: adresy schránok, nie id (id sa môže zmeniť; staršie tokeny s id prevedie oauth.js pri štarte).
-  // Predvolený je config.defaultAccount, ak je medzi nimi, inak prvý povolený. Účty (a ich IMAP spojenia) sú zdieľané.
+  // Predvolený je predvolený účet celku, ak je medzi nimi, inak prvý povolený. Účty (a ich IMAP spojenia) sú zdieľané.
   subset(allowed) {
     const set = new Set(allowed);
     const list = this.all().filter(a => set.has(a.acc.email));
-    const defaultId = list.some(a => a.id === config.defaultAccount) ? config.defaultAccount : list[0]?.id;
+    const defaultId = list.some(a => a.id === this.defaultId) ? this.defaultId : list[0]?.id;
     return {
       defaultId,
       all: () => list,
