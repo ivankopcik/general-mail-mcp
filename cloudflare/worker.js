@@ -3,6 +3,21 @@
 
 import { DurableObject } from 'cloudflare:workers';
 
+// Kontajner používa verejný obraz node:22 a kód si pri štarte stiahne z verejného repozitára (ako na VPS), vždy
+// presne commit CODE_COMMIT. Nová verzia = zmeniť CODE_COMMIT. Beží pod používateľom node, nie ako root.
+const BOOT = `set -e
+mkdir -p /app /data && chown node:node /app /data
+cat > /tmp/boot.sh <<'EOF'
+set -e
+cd /app
+node -e 'fetch("https://codeload.github.com/" + process.env.CODE_REPO + "/tar.gz/" + process.env.CODE_COMMIT).then(async r => { if (!r.ok) throw new Error("GitHub " + r.status); require("fs").writeFileSync("/tmp/code.tgz", Buffer.from(await r.arrayBuffer())) }).catch(e => { console.error("[deploy]", e.message); process.exit(1) })'
+tar xzf /tmp/code.tgz --strip-components=1
+npm ci --omit=dev --no-audit --no-fund --no-update-notifier --loglevel=error
+echo "[deploy] kód: $CODE_COMMIT"
+exec node cloudflare/start.mjs
+EOF
+exec setpriv --reuid=node --regid=node --init-groups env HOME=/home/node sh /tmp/boot.sh`;
+
 const APP_PORT = 3000;
 const STATE_PORT = 3001;
 // Nečinný kontajner zaspí. Viac ako hodina zámerne: v pamäti servera sú hodinové limity (odoslané maily,
@@ -43,19 +58,22 @@ export class MailServer extends DurableObject {
 
   async ensureRunning() {
     const c = this.ctx.container;
-    const missing = ['PUBLIC_URL', 'LOGIN_PASSWORD', 'SETUP_TOKEN', 'ACCOUNTS_JSON'].filter(k => !this.env[k]);
+    const missing = ['PUBLIC_URL', 'ACCOUNTS_JSON', 'CODE_REPO', 'CODE_COMMIT'].filter(k => !this.env[k]);
     if (missing.length) throw new Error(`v Cloudflare chýba nastavenie: ${missing.join(', ')}`);
+    // Bez LOGIN_PASSWORD sa prihlasuje heslom k predvolenej schránke, bez SETUP_TOKEN je /setup zatvorený:
+    // server vtedy dostane náhodné hodnoty, ktoré nikto nepozná.
+    const spare = this.ctx.storage.kv.get('spare') || { LOGIN_PASSWORD: crypto.randomUUID(), SETUP_TOKEN: crypto.randomUUID() };
+    this.ctx.storage.kv.put('spare', spare);
     const env = {
-      NODE_ENV: 'production', DATA_DIR: '/data', PORT: String(APP_PORT), TRUST_PROXY_HOPS: '1',
-      ...Object.fromEntries(Object.entries(this.env).filter(([, v]) => typeof v === 'string')),
+      NODE_ENV: 'production', DATA_DIR: '/data', PORT: String(APP_PORT), TRUST_PROXY_HOPS: '1', ...spare,
+      ...Object.fromEntries(Object.entries(this.env).filter(([, v]) => typeof v === 'string' && v)),
     };
-    const image = c.images.app;
     // nová verzia alebo zmenené nastavenie: starý kontajner ukončiť (stav je už uložený)
-    const version = await sha256(JSON.stringify([image, env]));
+    const version = await sha256(JSON.stringify([BOOT, env]));
     if (c.running && this.ctx.storage.kv.get('version') !== version) await c.destroy();
     if (!c.running) {
       this.ctx.storage.kv.put('version', version);
-      c.start({ image, instance: 'basic', enableInternet: true, env });
+      c.start({ entrypoint: ['sh', '-c', BOOT], enableInternet: true, env });
       this.ctx.waitUntil(c.monitor().then(
         () => console.log('[cloudflare] kontajner sa ukončil'),
         err => console.error('[cloudflare] kontajner spadol:', err?.message || err),
@@ -74,8 +92,9 @@ export class MailServer extends DurableObject {
         this.initialized = true;
         return;
       } catch (err) {
-        if (!c.running || i >= 150) throw err;
-        await scheduler.wait(200);
+        // štart zahŕňa stiahnutie kódu a npm ci
+        if (!c.running || i >= 360) throw err;
+        await scheduler.wait(500);
       }
     }
   }

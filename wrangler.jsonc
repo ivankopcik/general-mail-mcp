@@ -8,21 +8,28 @@
   "preview_urls": false,
   // Bez záznamu URL: odkaz na /setup obsahuje SETUP_TOKEN. Výpisy servera (console.log) ostávajú.
   "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
+  // ACCOUNTS_JSON je nastavený len v Cloudflare, nasadenie ho nesmie zmazať. SETUP_TOKEN a LOGIN_PASSWORD sú secrets.
+  "keep_vars": true,
   "vars": {
     // Kde beží server a leží stav. Po prvom nasadení nemeniť: iná lokalita = iný, prázdny stav.
     "JURISDICTION": "eu",
     "SERVER_NAME": "FBC Mail",
     // Verejná adresa bez /mcp. Iný účet alebo vlastná doména = zmeniť.
-    "PUBLIC_URL": "https://general-mail-mcp.broad-smoke-9168.workers.dev"
+    "PUBLIC_URL": "https://general-mail-mcp.broad-smoke-9168.workers.dev",
+    // Kód servera, ktorý si kontajner stiahne. Nová verzia = iný commit.
+    "CODE_REPO": "ivankopcik/general-mail-mcp",
+    "CODE_COMMIT": "7618dc193a74969aea23039a120b9de8b5c2d8d9"
   },
-  // LOGIN_PASSWORD, SETUP_TOKEN a ACCOUNTS_JSON sa zadávajú ako secrets v Cloudflare, nikdy nie sem
   "containers": [
     {
+      "name": "general-mail-mcp",
       "class_name": "MailServer",
-      "scheduling_policy": "durable_object",
-      "images": { "app": { "dockerfile": "./cloudflare/Dockerfile", "build_context": "." } }
+      "image": "docker.io/library/node:22-bookworm-slim",
+      "instance_type": "basic",
+      "max_instances": 1,
+      "constraints": { "jurisdiction": "eu" }
     }
   ],
   "durable_objects": { "bindings": [{ "name": "MAIL_SERVER", "class_name": "MailServer" }] },
-  "exports": { "MailServer": { "type": "durable-object", "storage": "sqlite" } }
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MailServer"] }]
 }

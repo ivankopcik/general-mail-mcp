@@ -1,22 +1,25 @@
 # Nasadenie na Cloudflare
 
-Worker (`worker.js`) prepošle požiadavku Durable Objectu, ten spustí kontajner s nezmeneným serverom zo `src/`.
-Disk kontajnera je dočasný, preto prihlásenia a heslá zo `/setup` drží úložisko Durable Objectu (`JURISDICTION`, predvolene EÚ).
-Po 65 minútach nečinnosti kontajner zaspí a pri ďalšej požiadavke sa sám spustí.
+Worker (`worker.js`) prepošle požiadavku Durable Objectu, ten spustí kontajner (verejný obraz `node:22-bookworm-slim`).
+Kontajner si stiahne z tohto repozitára commit `CODE_COMMIT`, nainštaluje závislosti a spustí nezmenený server zo `src/`.
+Disk kontajnera je dočasný, preto prihlásenia a heslá zo `/setup` drží úložisko Durable Objectu (`JURISDICTION`, EÚ).
+Po 65 minútach nečinnosti kontajner zaspí. Prvá požiadavka potom čaká na štart (desiatky sekúnd), ďalšie idú hneď.
 
-## Prvé nasadenie
+## Nastavenie
 
-1. Cloudflare účet s plánom Workers Paid (Containers vo Free nie sú).
-2. Vo `wrangler.jsonc` nastav `PUBLIC_URL` (bez `/mcp`).
-3. Workers & Pages → Create application → Import a repository → tento repozitár. Deploy command: `npx wrangler deploy`.
-4. Worker → Settings → Variables and Secrets, typ Secret:
-   - `LOGIN_PASSWORD` (aspoň 12 znakov)
-   - `SETUP_TOKEN` (dlhý náhodný reťazec)
-   - `ACCOUNTS_JSON` (tvar ako v `.env.example`, bez hesiel)
-5. `https://<PUBLIC_URL>/setup?token=<SETUP_TOKEN>`: heslá k schránkam.
-6. Claude → Settings → Connectors → Add custom connector → `https://<PUBLIC_URL>/mcp`.
+| Názov | Kde | Význam |
+|---|---|---|
+| `SETUP_TOKEN` | secret | otvára `/setup`; kým nie je zadaný, `/setup` je zatvorený. Po zadaní hesiel ho možno zmazať. |
+| `LOGIN_PASSWORD` | secret, voliteľné | heslo na prihlásenie klientov; bez neho sa prihlasuje heslom k predvolenej schránke |
+| `ACCOUNTS_JSON` | premenná v Cloudflare | schránky bez hesiel, tvar ako v `.env.example` |
+| `PUBLIC_URL`, `CODE_REPO`, `CODE_COMMIT` | `wrangler.jsonc` | adresa a verzia kódu |
 
-Ďalšie nasadenie = push do `main`. Nová verzia aj zmena nastavenia reštartujú kontajner pri najbližšej požiadavke.
+Heslá: `https://<PUBLIC_URL>/setup?token=<SETUP_TOKEN>`. Konektor v Claude: `https://<PUBLIC_URL>/mcp`.
+
+## Nová verzia
+
+Push do `main`, v `wrangler.jsonc` zmeniť `CODE_COMMIT` a `npx wrangler deploy` (alebo zmeniť premennú `CODE_COMMIT` v Cloudflare).
+Zmena nastavenia reštartuje kontajner pri najbližšej požiadavke, prihlásenia ostanú.
 
 ## Rozdiely oproti VPS
 
@@ -25,4 +28,4 @@ Po 65 minútach nečinnosti kontajner zaspí a pri ďalšej požiadavke sa sám 
 
 ## Lokálne
 
-`.dev.vars` so secrets, `PUBLIC_URL=http://localhost:8787` a `JURISDICTION=`, potom `npx wrangler dev` (potrebuje Docker).
+`.dev.vars` s `ACCOUNTS_JSON`, `PUBLIC_URL=http://localhost:8787` a `JURISDICTION=`, potom `npx wrangler dev` (potrebuje Docker).
